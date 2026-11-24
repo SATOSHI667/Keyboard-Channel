@@ -13,6 +13,8 @@ __pycache__/
 data/raw/*.wav
 data/raw/*.csv
 data/spectrograms/**/*.npy
+data/*.m4a
+data/*.mp3
 models/*.pt
 models/*.pth
 
