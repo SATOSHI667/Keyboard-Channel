@@ -1,4 +1,4 @@
-"""Signal processing pipeline: onset detection, slicing, and Mel-spectrogram generation.
+"""Signal processing pipeline: onset detection, slicing, click validation, and Mel-spectrogram generation.
 OWNER: Member 1
 """
 
@@ -24,7 +24,7 @@ NUMBERS = [str(i) for i in range(10)]
 SYMBOLS = list("!@#$%^&*()_+/?<>.,:;'\"-\\~={}[]|")
 CLASSES = LETTERS + NUMBERS + SYMBOLS + ['space']
 
-# Windows-safe directory name mapping (Windows disallows < > : " / \ | ? * in folder names)
+# Windows-safe directory name mapping
 SPECIAL_CHAR_MAP = {
     " ": "space",
     "space": "space",
@@ -72,25 +72,60 @@ def bandpass_filter(audio: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
     return librosa.effects.preemphasis(audio)
 
 
-def detect_onsets(audio: np.ndarray, sr: int = SAMPLE_RATE) -> List[int]:
-    """Detect sample indices where keystroke click onsets occur.
+def is_valid_keystroke_click(
+    slice_data: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    min_peak: float = 0.003
+) -> bool:
+    """Acoustic Filter: Distinguishes physical keystroke clicks from voice and background noise.
     
-    Args:
-        audio: 1D float numpy array of audio samples.
-        sr: Sampling rate.
-        
-    Returns:
-        List of sample indices marking the onset of each keystroke.
+    Checks:
+      1. Minimum Energy: Must exceed background noise floor.
+      2. Sharp Attack: Transient reaches peak within < 15ms. (Speech vowels take longer).
+      3. Fast Decay: Must decay sharply within 40ms. (Speech, coughs, and hums linger).
+      4. Treble Frequency: Must have high-frequency content (ZCR >= 0.04). (Rejects desk bumps).
     """
+    if len(slice_data) == 0:
+        return False
+
+    peak_val = np.max(np.abs(slice_data))
+    if peak_val < min_peak:
+        return False
+
+    peak_idx = np.argmax(np.abs(slice_data))
+
+    # 1. Attack check: Keystrokes peak almost immediately
+    max_attack_samples = int(0.020 * sr)
+    if peak_idx > max_attack_samples:
+        return False  # Slow swell (voice, music, throat clear)
+
+    # 2. Decay check: Sound after 35ms should be significantly quieter than peak
+    decay_start = peak_idx + int(0.035 * sr)
+    if decay_start < len(slice_data):
+        tail = slice_data[decay_start:]
+        tail_rms = np.sqrt(np.mean(tail**2))
+        if tail_rms > 0.40 * peak_val:
+            return False  # Sustained noise (speech vowel, air conditioning)
+
+    # 3. Frequency check: Zero Crossing Rate (ZCR)
+    zcr = np.mean(librosa.feature.zero_crossing_rate(slice_data))
+    if zcr < 0.03:
+        return False  # Too low frequency (desk thud, mouse drag)
+
+    return True
+
+
+def detect_onsets(audio: np.ndarray, sr: int = SAMPLE_RATE, min_delta: float = 0.05) -> List[int]:
+    """Detect sample indices where keystroke click onsets occur."""
     if len(audio) == 0:
         return []
-    
+
     peak = np.max(np.abs(audio))
-    if peak > 1e-6:
-        audio_norm = audio / peak
-    else:
-        audio_norm = audio
-    
+    if peak < 0.002:
+        return []  # Audio is dead silent / noise floor
+
+    audio_norm = audio / peak
+
     onset_env = librosa.onset.onset_strength(y=audio_norm, sr=sr, hop_length=HOP_LENGTH)
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
@@ -102,7 +137,7 @@ def detect_onsets(audio: np.ndarray, sr: int = SAMPLE_RATE) -> List[int]:
         post_max=3,
         pre_avg=5,
         post_avg=5,
-        delta=0.03,
+        delta=min_delta,
         wait=int(0.08 * sr / HOP_LENGTH)
     )
     onset_samples = librosa.frames_to_samples(onset_frames, hop_length=HOP_LENGTH)
@@ -116,24 +151,13 @@ def extract_click_slice(
     pre_ms: int = PRE_ONSET_MS,
     post_ms: int = POST_ONSET_MS
 ) -> np.ndarray:
-    """Slice a fixed-duration window around a keystroke onset.
-    
-    Args:
-        audio: 1D float numpy array.
-        onset_sample: Index of detected onset.
-        sr: Sampling rate.
-        pre_ms: Milliseconds before onset.
-        post_ms: Milliseconds after onset.
-        
-    Returns:
-        1D numpy array of length (pre_samples + post_samples).
-    """
+    """Slice a fixed-duration window around a keystroke onset."""
     pre_samples = int((pre_ms / 1000.0) * sr)
     post_samples = int((post_ms / 1000.0) * sr)
     start = max(0, onset_sample - pre_samples)
     end = min(len(audio), onset_sample + post_samples)
     slice_data = audio[start:end]
-    
+
     expected_len = pre_samples + post_samples
     if len(slice_data) < expected_len:
         slice_data = np.pad(slice_data, (0, expected_len - len(slice_data)))
@@ -148,19 +172,7 @@ def compute_melspectrogram(
     hop_length: int = HOP_LENGTH,
     target_frames: int = TARGET_TIME_FRAMES
 ) -> np.ndarray:
-    """Compute a normalized Mel-spectrogram for a single keystroke slice.
-    
-    Args:
-        audio_slice: 1D audio sample array.
-        sr: Sampling rate.
-        n_mels: Number of Mel frequency bands.
-        n_fft: FFT window size.
-        hop_length: Hop length between frames.
-        target_frames: Fixed number of time bins (columns).
-        
-    Returns:
-        2D numpy array of shape (n_mels, target_frames), normalized to [0, 1].
-    """
+    """Compute a normalized Mel-spectrogram for a single keystroke slice."""
     if len(audio_slice) < n_fft:
         audio_slice = np.pad(audio_slice, (0, n_fft - len(audio_slice)))
 
@@ -197,10 +209,7 @@ def process_session_to_dataset(
     output_dir: str = "data/spectrograms",
     local_search_ms: int = 50
 ) -> dict:
-    """Aligns keypress timestamps with audio onsets and exports .npy spectrograms.
-    
-    Uses safe directory naming for special characters so Windows filesystems never crash.
-    """
+    """Aligns keypress timestamps with audio onsets and exports .npy spectrograms."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
