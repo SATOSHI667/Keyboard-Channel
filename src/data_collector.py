@@ -54,7 +54,6 @@ class KeystrokeDataCollector:
         t = time.perf_counter() - self.start_time
         try:
             if hasattr(key, 'char') and key.char:
-                # Lowercase letters, but preserve symbols and digits as-is
                 char = key.char.lower() if key.char.isalpha() else key.char
             elif key == keyboard.Key.space:
                 char = "space"
@@ -73,19 +72,19 @@ class KeystrokeDataCollector:
 
     def start_session(self, session_name: str = "session_1"):
         """Runs an interactive recording session."""
-        print("=" * 65)
+        print("=" * 70)
         print(f"🎙️  KEYSTROKE RECORDER: {session_name}")
-        print("=" * 65)
+        print("=" * 70)
         print(f"Supported classes ({len(CLASSES)} total):")
         print("  - Letters: a-z")
         print("  - Digits:  0-9")
-        print("  - Symbols: ! @ # $ % ^ & * ( ) _ + / ? < > . , space")
-        print("-" * 65)
+        print("  - Symbols: ! @ # $ % ^ & * ( ) _ + / ? < > . , : ; ' \" - \\ ~ = space")
+        print("-" * 70)
         print("Instructions:")
         print("  1. Keep microphone close to the keyboard (15-30 cm).")
         print("  2. Type letters, numbers, and symbols (~0.3s pause between keys).")
         print("  3. Press ESC at any time to finish and auto-process.")
-        print("=" * 65)
+        print("=" * 70)
 
         self.audio_chunks = []
         self.events = []
@@ -123,17 +122,17 @@ class KeystrokeDataCollector:
         df = pd.DataFrame(self.events)
         df.to_csv(str(csv_path), index=False)
 
-        print("\n\n" + "=" * 65)
+        print("\n\n" + "=" * 70)
         print(f"✅ Session Saved Successfully!")
         print(f"  - Audio file: {wav_path} ({duration_sec:.1f} seconds)")
         print(f"  - Keypress log: {csv_path} ({len(self.events)} keystrokes)")
-        print("=" * 65)
+        print("=" * 70)
 
         print("\n⚙️  Processing audio into 64x32 Mel-spectrograms...")
         spectrogram_out_dir = PROJECT_ROOT / "data" / "spectrograms"
         stats = process_session_to_dataset(str(wav_path), str(csv_path), output_dir=str(spectrogram_out_dir))
         print(f"✅ Extracted {stats.get('matched', 0)} / {len(self.events)} keystroke spectrograms into data/spectrograms/")
-        print("=" * 65)
+        print("=" * 70)
 
         return wav_path, csv_path
 
