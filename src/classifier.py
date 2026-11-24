@@ -2,15 +2,28 @@
 OWNER: Member 2
 """
 
+import sys
+from pathlib import Path
 from typing import List, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
+from torch.utils.data import Dataset, DataLoader
 
+try:
+    from src.signal_processing import CLASSES, get_safe_class_name
+except ModuleNotFoundError:
+    from signal_processing import CLASSES, get_safe_class_name
 
-CLASSES = [chr(c) for c in range(ord('a'), ord('z') + 1)] + ['space']
-NUM_CLASSES = len(CLASSES)  # 27 classes
+NUM_CLASSES = len(CLASSES)
+CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
+IDX_TO_CLASS = {i: c for i, c in enumerate(CLASSES)}
 
 
 class KeystrokeCNN(nn.Module):
@@ -41,19 +54,118 @@ class KeystrokeCNN(nn.Module):
         return x
 
 
+class KeystrokeDataset(Dataset):
+    """Loads extracted .npy Mel-spectrogram files from data/spectrograms/."""
+
+    def __init__(self, data_dir: str = None):
+        self.data_dir = Path(data_dir or (PROJECT_ROOT / "data" / "spectrograms"))
+        self.samples = []  # (filepath, label_idx)
+
+        for char in CLASSES:
+            safe_name = get_safe_class_name(char)
+            char_folder = self.data_dir / safe_name
+            if char_folder.exists():
+                for f in char_folder.glob("*.npy"):
+                    self.samples.append((f, CLASS_TO_IDX[char]))
+
+        print(f"Loaded {len(self.samples)} samples across {len(CLASSES)} classes from {self.data_dir}")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        file_path, label = self.samples[idx]
+        spec = np.load(file_path).astype(np.float32)
+        # Add channel dimension: (1, 64, 32)
+        tensor = torch.tensor(spec).unsqueeze(0)
+        return tensor, torch.tensor(label, dtype=torch.long)
+
+
+def train_model(epochs: int = 25, batch_size: int = 16, lr: float = 1e-3, save_path: str = None):
+    """Trains the KeystrokeCNN on data/spectrograms/ and saves weights."""
+    save_path = Path(save_path or (PROJECT_ROOT / "models" / "best_classifier.pt"))
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dataset = KeystrokeDataset()
+    if len(dataset) == 0:
+        print("No samples found! Record data with data_collector.py first.")
+        return
+
+    train_size = int(0.8 * len(dataset))
+    val_size = len(dataset) - train_size
+    train_set, val_set = torch.utils.data.random_split(dataset, [train_size, val_size])
+
+    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_set, batch_size=batch_size, shuffle=False)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Training on device: {device} | Total: {len(dataset)} (Train: {train_size}, Val: {val_size})")
+
+    model = KeystrokeCNN(NUM_CLASSES).to(device)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    best_val_acc = 0.0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        correct = 0
+        total = 0
+
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(device), labels.to(device)
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item() * inputs.size(0)
+            preds = outputs.argmax(dim=-1)
+            correct += (preds == labels).sum().item()
+            total += labels.size(0)
+
+        train_acc = correct / max(1, total)
+
+        # Validation
+        model.eval()
+        val_correct = 0
+        val_total = 0
+        with torch.no_grad():
+            for inputs, labels in val_loader:
+                inputs, labels = inputs.to(device), labels.to(device)
+                outputs = model(inputs)
+                preds = outputs.argmax(dim=-1)
+                val_correct += (preds == labels).sum().item()
+                val_total += labels.size(0)
+
+        val_acc = val_correct / max(1, val_total)
+        print(f"Epoch {epoch:02d}/{epochs} | Train Loss: {total_loss/max(1,total):.4f} | Train Acc: {train_acc*100:.1f}% | Val Acc: {val_acc*100:.1f}%")
+
+        if val_acc >= best_val_acc:
+            best_val_acc = val_acc
+            torch.save(model.state_dict(), str(save_path))
+
+    print(f"✅ Training Complete! Best Val Acc: {best_val_acc*100:.1f}%. Saved to {save_path}")
+
+
 class KeystrokePredictor:
     """Wrapper for inference on single or batch spectrograms."""
 
     def __init__(self, model_path: str = None, device: str = None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = KeystrokeCNN(NUM_CLASSES).to(self.device)
-        if model_path:
-            self.model.load_state_dict(torch.load(model_path, map_location=self.device))
+        default_path = PROJECT_ROOT / "models" / "best_classifier.pt"
+        target_path = Path(model_path) if model_path else default_path
+
+        if target_path.exists():
+            self.model.load_state_dict(torch.load(str(target_path), map_location=self.device))
+            print(f"Loaded weights from {target_path}")
         self.model.eval()
 
     def predict_probs(self, mel_spectrogram: np.ndarray) -> np.ndarray:
         """Returns probability distribution over CLASSES for one spectrogram."""
-        # mel_spectrogram: shape (64, 32) or (1, 64, 32)
         if mel_spectrogram.ndim == 2:
             tensor = torch.tensor(mel_spectrogram, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
         else:
@@ -69,3 +181,17 @@ class KeystrokePredictor:
         probs = self.predict_probs(mel_spectrogram)
         idx = int(np.argmax(probs))
         return CLASSES[idx], float(probs[idx])
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train", action="store_true", help="Train the CNN model")
+    parser.add_argument("--epochs", type=int, default=25, help="Number of training epochs")
+    args = parser.parse_args()
+
+    if args.train:
+        train_model(epochs=args.epochs)
+    else:
+        print(f"KeystrokePredictor initialized with {NUM_CLASSES} classes: {CLASSES}")
+        print("To train the model, run: python src/classifier.py --train")
