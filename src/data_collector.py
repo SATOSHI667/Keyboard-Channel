@@ -78,7 +78,7 @@ class KeystrokeDataCollector:
         print(f"Supported classes ({len(CLASSES)} total):")
         print("  - Letters: a-z")
         print("  - Digits:  0-9")
-        print("  - Symbols: ! @ # $ % ^ & * ( ) _ + / ? < > . , : ; ' \" - \\ ~ = space")
+        print("  - Symbols: ! @ # $ % ^ & * ( ) _ + / ? < > . , : ; ' \" - \\ ~ = { } [ ] | space")
         print("-" * 70)
         print("Instructions:")
         print("  1. Keep microphone close to the keyboard (15-30 cm).")
@@ -132,7 +132,7 @@ class KeystrokeDataCollector:
         spectrogram_out_dir = PROJECT_ROOT / "data" / "spectrograms"
         stats = process_session_to_dataset(str(wav_path), str(csv_path), output_dir=str(spectrogram_out_dir))
         print(f"✅ Extracted {stats.get('matched', 0)} / {len(self.events)} keystroke spectrograms into data/spectrograms/")
-        print("=" * 70)
+        print("=" * 60)
 
         return wav_path, csv_path
 

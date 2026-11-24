@@ -18,10 +18,10 @@ HOP_LENGTH = 128
 N_FFT = 1024
 TARGET_TIME_FRAMES = 32
 
-# Supported character set: 26 letters + 10 digits + 26 symbols + space = 63 classes
+# Supported character set: 26 letters + 10 digits + 31 symbols + space = 68 classes
 LETTERS = [chr(c) for c in range(ord('a'), ord('z') + 1)]
 NUMBERS = [str(i) for i in range(10)]
-SYMBOLS = list("!@#$%^&*()_+/?<>.,:;'\"-\\~=")
+SYMBOLS = list("!@#$%^&*()_+/?<>.,:;'\"-\\~={}[]|")
 CLASSES = LETTERS + NUMBERS + SYMBOLS + ['space']
 
 # Windows-safe directory name mapping (Windows disallows < > : " / \ | ? * in folder names)
@@ -54,6 +54,11 @@ SPECIAL_CHAR_MAP = {
     "\\": "sym_backslash",
     "~": "sym_tilde",
     "=": "sym_equal",
+    "{": "sym_brace_open",
+    "}": "sym_brace_close",
+    "[": "sym_bracket_open",
+    "]": "sym_bracket_close",
+    "|": "sym_pipe",
 }
 
 
