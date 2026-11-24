@@ -1,34 +1,32 @@
 # Acoustic Keystroke Side-Channel: Attack & Defense
 
-**ASCSS Hackathon Challenge: "The keyboard is leaking: decode typing from a phone microphone, then stop it"**
-
-This repository contains the end-to-end implementation of an acoustic eavesdropping attack on keyboard emissions and its corresponding software acoustic defense.
+Implementation of an acoustic side-channel attack on keyboard emissions and a software-based acoustic masking defense.
 
 ---
 
-## 📁 Repository Structure & Ownership
+## 📁 Repository Structure
 
 ```
 keyboard-sidechannel/
 ├── data/
-│   ├── raw/                 # Continuous WAV recordings + keypress logs (Member 1)
-│   └── spectrograms/        # 64x32 Mel-spectrogram tensors per class (Member 1)
-├── models/                  # Trained PyTorch model checkpoints (Member 2)
+│   ├── raw/                 # Continuous audio recordings and keystroke timestamp logs
+│   └── spectrograms/        # 64x32 Mel-spectrogram tensors per character class
+├── models/                  # Trained PyTorch model checkpoints
 ├── src/
-│   ├── signal_processing.py # Onset detection & Mel-spectrogram extraction (Member 1)
-│   ├── data_collector.py    # Automated keystroke audio recorder (Member 1)
-│   ├── classifier.py        # Keystroke CNN classifier (Member 2)
-│   ├── language_decoder.py  # Dictionary & beam search decoder (Member 2)
-│   ├── acoustic_shield.py   # Acoustic masking & jamming defense (Member 3)
-│   ├── app.py               # Streamlit live demo & benchmark UI (Member 3)
-│   └── generate_mock_data.py# Test data generator for rapid offline development
-├── requirements.txt         # Core dependencies
-└── README.md                # Quickstart and team guides
+│   ├── signal_processing.py # Onset detection and Mel-spectrogram extraction
+│   ├── data_collector.py    # Automated keystroke audio recording tool
+│   ├── classifier.py        # Keystroke CNN classifier model
+│   ├── language_decoder.py  # Dictionary and beam search word decoder
+│   ├── acoustic_shield.py   # Acoustic masking and keystroke jamming defense
+│   ├── app.py               # Streamlit live demonstration and benchmark dashboard
+│   └── generate_mock_data.py# Test dataset generator for offline development
+├── requirements.txt         # Project dependencies
+└── README.md                # Project documentation
 ```
 
 ---
 
-## 🚀 Quickstart for Team Members
+## 🚀 Setup & Usage
 
 ### 1. Activate the Virtual Environment
 On Windows (PowerShell):
@@ -36,39 +34,19 @@ On Windows (PowerShell):
 .\venv\Scripts\Activate.ps1
 ```
 
-### 2. Install Requirements
+### 2. Install Dependencies
 ```powershell
 pip install -r requirements.txt
 ```
 
-### 3. Generate Mock Data (to develop models offline before real audio recording)
+### 3. Generate Test Data
+Populate `data/spectrograms` with synthetic samples for testing:
 ```powershell
 python src/generate_mock_data.py
 ```
 
-### 4. Run the Streamlit Demonstration App
+### 4. Run the Demonstration Dashboard
+Launch the interactive Streamlit dashboard:
 ```powershell
 streamlit run src/app.py
 ```
-
----
-
-## 👥 Team Workstreams & Contracts
-
-### Member 1: Audio Signal & Data
-* **Files:** `src/data_collector.py`, `src/signal_processing.py`
-* **Output Contract:**
-  * Function `detect_onsets(audio: np.ndarray) -> list[int]`
-  * Function `compute_melspectrogram(audio_slice: np.ndarray) -> np.ndarray` returning shape `(64, 32)` normalized `[0.0, 1.0]`.
-
-### Member 2: Model & Language Decoder
-* **Files:** `src/classifier.py`, `src/language_decoder.py`
-* **Output Contract:**
-  * Class `KeystrokePredictor`: method `predict_char(mel_spec) -> (char, conf)` and `predict_probs(mel_spec) -> ndarray`
-  * Class `LanguageDecoder`: method `decode_word(probs_list, classes) -> str`
-
-### Member 3: Acoustic Defense & Demo Dashboard
-* **Files:** `src/acoustic_shield.py`, `src/app.py`
-* **Output Contract:**
-  * Class `AcousticShield`: methods `start(mode, volume)` and `stop()`
-  * Streamlit app demonstrating real-time attack detection and defense degradation.
