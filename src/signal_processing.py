@@ -46,7 +46,6 @@ SPECIAL_CHAR_MAP = {
     ">": "sym_gt",
     ".": "sym_dot",
     ",": "sym_comma",
-    # Additional symbols:
     ":": "sym_colon",
     ";": "sym_semicolon",
     "'": "sym_single_quote",
@@ -215,10 +214,10 @@ def process_session_to_dataset(
     stats = {"total_keys": len(df_keys), "matched": 0}
 
     for _, row in df_keys.iterrows():
-        key_raw = str(row["key"]).strip("'\"")
+        key_raw = str(row["key"])
         if key_raw == "key.space":
             key_char = "space"
-        elif key_raw.isalpha():
+        elif len(key_raw) == 1 and key_raw.isalpha():
             key_char = key_raw.lower()
         else:
             key_char = key_raw
