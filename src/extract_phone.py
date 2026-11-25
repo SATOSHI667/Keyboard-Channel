@@ -97,10 +97,13 @@ def _load_audio(path: Path):
 def extract_file(path: Path, out_root: Path) -> dict:
     """Slices one single-key recording into labeled spectrograms."""
     stem = path.stem.strip().lower()
-    if stem not in VALID_STEMS:
+    # Allow descriptive suffixes after a hyphen, e.g. 'e-noise' -> key 'e',
+    # 'sym_dot-loud' -> key 'sym_dot'. Underscore is kept (safe names use it).
+    key_stem = stem if stem in VALID_STEMS else stem.split("-")[0]
+    if key_stem not in VALID_STEMS:
         return {"file": path.name, "status": f"skipped (name '{stem}' is not a known key)"}
 
-    char = SAFE_TO_CHAR.get(stem, stem)
+    char = SAFE_TO_CHAR.get(key_stem, key_stem)
     safe = get_safe_class_name(char)
 
     audio, sr = _load_audio(path)
