@@ -41,7 +41,10 @@ class LanguageDecoder:
             return ""
 
         # Simple greedy decode as baseline
-        greedy_chars = [classes[int(np.argmax(p))] for p in char_probs_list]
+        greedy_chars = [
+            " " if classes[int(np.argmax(p))] == "space" else classes[int(np.argmax(p))]
+            for p in char_probs_list
+        ]
         greedy_word = "".join(greedy_chars).strip()
 
         # Check if greedy word is in dictionary

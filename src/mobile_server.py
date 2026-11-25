@@ -1,10 +1,12 @@
 """Mobile Web Server & Live Acoustic Keystroke Decoder.
-Includes Intelligent Acoustic Noise Filtering to reject speech, room noise, and spurious clicks.
+Low-latency transient-triggered audio streaming with acoustic noise filtering
+and hardware sample-rate normalization for iOS/Android/Desktop browsers.
 """
 
 import sys
 import io
 import socket
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -13,8 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import numpy as np
 import soundfile as sf
+import librosa
 import uvicorn
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 from starlette.middleware.cors import CORSMiddleware
@@ -37,7 +41,22 @@ decoder = LanguageDecoder()
 shield = AcousticShield()
 
 # Minimum confidence required for a character to be printed (rejects random noise)
-MIN_CONFIDENCE_THRESHOLD = 0.20
+MIN_CONFIDENCE_THRESHOLD = 0.15
+
+
+def _warmup_pipeline():
+    """Pre-warms Librosa/Numba JIT and PyTorch so the first live keystroke has ~20ms latency."""
+    try:
+        for sr_test in (44100, 48000):
+            dummy = np.zeros(int(sr_test * 0.15), dtype=np.float32)
+            idx0 = int(sr_test * 0.04)
+            decay = np.exp(-np.arange(len(dummy) - idx0) / (0.005 * sr_test))
+            dummy[idx0:] = 0.2 * decay * np.sin(2 * np.pi * 2000 * np.arange(len(dummy) - idx0) / sr_test)
+            buf = io.BytesIO()
+            sf.write(buf, dummy, sr_test, format="WAV", subtype="PCM_16")
+            _process_audio_sync(buf.getvalue(), 0.004)
+    except Exception:
+        predictor.predict_probs(np.zeros((64, 32), dtype=np.float32))
 
 
 def get_local_ip() -> str:
@@ -52,7 +71,7 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
-# --- HTML / JS Mobile Frontend with Client-Side Noise Gate ---
+# --- HTML / JS Mobile Frontend with Burst-Aware Transient Capture ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -82,21 +101,22 @@ HTML_PAGE = """<!DOCTYPE html>
         
         canvas { width: 100%; height: 50px; background: #000000; border-radius: 8px; margin-top: 6px; }
 
-        .terminal { background: #05070a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 100px; font-family: monospace; font-size: 1.1rem; }
+        .terminal { background: #05070a; border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 110px; font-family: monospace; font-size: 1.1rem; }
         .stream-title { font-size: 0.72rem; color: #8b949e; text-transform: uppercase; margin-bottom: 4px; display: flex; justify-content: space-between; }
         .raw-keys { color: var(--accent); font-weight: bold; letter-spacing: 2px; word-break: break-all; min-height: 26px; }
-        .word-result { color: var(--success); font-size: 1.25rem; font-weight: bold; margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 6px; word-break: break-word; }
+        .word-result { color: var(--success); font-size: 1.25rem; font-weight: bold; margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 6px; word-break: break-word; min-height: 30px; }
         
         .btn { width: 100%; padding: 14px; border: none; border-radius: 10px; font-size: 1rem; font-weight: bold; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; transition: 0.2s; }
         .btn-start { background: var(--danger); color: white; }
         .btn-start.listening { background: var(--success); animation: pulse 2s infinite; }
-        .btn-clear { background: var(--card); border: 1px solid var(--border); color: #8b949e; margin-top: 8px; padding: 6px; font-size: 0.8rem; }
+        .btn-clear { background: var(--card); border: 1px solid var(--border); color: #8b949e; margin-top: 8px; padding: 8px; font-size: 0.82rem; }
+        .btn-shield { background: rgba(88, 166, 255, 0.15); border: 1px solid var(--accent); color: var(--accent); padding: 4px 10px; border-radius: 6px; font-size: 0.75rem; font-weight: bold; cursor: pointer; }
         
-        .controls-row { display: flex; align-items: center; justify-content: space-between; font-size: 0.8rem; gap: 8px; margin-top: 6px; }
+        .controls-row { display: flex; align-items: center; justify-content: space-between; font-size: 0.8rem; gap: 8px; margin-top: 8px; }
         .controls-row input[type="range"] { flex: 1; }
 
-        .shield-banner { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-radius: 8px; background: rgba(88, 166, 255, 0.1); border: 1px solid var(--border); font-size: 0.82rem; }
-        .shield-badge { font-weight: bold; padding: 3px 6px; border-radius: 6px; font-size: 0.72rem; }
+        .shield-banner { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 8px; background: rgba(88, 166, 255, 0.08); border: 1px solid var(--border); font-size: 0.82rem; gap: 8px; }
+        .shield-badge { font-weight: bold; padding: 3px 8px; border-radius: 6px; font-size: 0.72rem; }
         .shield-off { background: rgba(248, 81, 73, 0.2); color: var(--danger); }
         .shield-on { background: rgba(63, 185, 80, 0.2); color: var(--success); }
 
@@ -114,12 +134,14 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="container">
         <header>
             <h1>📱 Keystroke Eavesdropper</h1>
-            <p class="subtitle">Acoustic Side-Channel Decoder with Voice/Noise Filter</p>
+            <p class="subtitle">Instant Acoustic Side-Channel Decoder</p>
         </header>
 
         <div class="shield-banner">
-            <span>Laptop Defense Status:</span>
-            <span id="shield-status" class="shield-badge shield-off">SHIELD OFF</span>
+            <div>
+                <span id="shield-status" class="shield-badge shield-off">SHIELD OFF</span>
+            </div>
+            <button class="btn-shield" onclick="toggleShield()">Toggle Defense</button>
         </div>
 
         <button id="toggle-btn" class="btn btn-start" onclick="toggleListening()">
@@ -128,7 +150,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
         <div class="card">
             <div class="stream-title">
-                <span>Microphone Activity</span>
+                <span>Mic Activity (<span id="sr-tag">-- kHz</span>)</span>
                 <span id="mic-status"><span class="status-dot"></span>Idle</span>
             </div>
             <canvas id="waveform"></canvas>
@@ -136,14 +158,20 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="controls-row">
                 <span>Noise Gate:</span>
                 <input type="range" id="noise-gate" min="1" max="10" value="4" oninput="updateGateLabel()">
-                <span id="gate-val" style="width: 50px; text-align: right;">Med</span>
+                <span id="gate-val" style="width: 52px; text-align: right;">Normal</span>
             </div>
         </div>
 
         <div class="card">
-            <div class="stream-title">Live Intercepted Keystrokes</div>
+            <div class="stream-title">
+                <span>Live Intercepted Keystrokes</span>
+                <span id="latency-tag" style="color: #8b949e;"></span>
+            </div>
             <div class="terminal">
-                <div class="stream-title"><span>Raw Key Stream</span><span id="confidence-tag" style="color: var(--accent);"></span></div>
+                <div class="stream-title">
+                    <span>Raw Key Stream</span>
+                    <span id="confidence-tag" style="color: var(--accent);"></span>
+                </div>
                 <div id="raw-keys" class="raw-keys">_</div>
                 <div class="stream-title" style="margin-top: 8px;">Reconstructed Text</div>
                 <div id="decoded-word" class="word-result">[Waiting for typing...]</div>
@@ -157,9 +185,23 @@ HTML_PAGE = """<!DOCTYPE html>
         let audioContext = null;
         let mediaStream = null;
         let processor = null;
-        let audioBuffer = [];
-        const BUFFER_SAMPLE_RATE = 44100;
-        const CHUNK_DURATION_SEC = 0.8; // process 800ms chunks
+        let actualSampleRate = 44100;
+
+        // Burst-aware ring-buffer capture state (eliminates 800ms lag & click slicing)
+        let preRollBuffer = [];
+        let preRollSamplesCount = 0;
+        let isCapturingBurst = false;
+        let captureBuffer = [];
+        let burstStartMs = 0;
+        let lastSpikeMs = 0;
+
+        const PRE_ROLL_MS = 60;
+        const SILENCE_HANG_MS = 130;
+        const MAX_BURST_MS = 550;
+
+        // Upload queue prevents dropped frames on mobile connections
+        const uploadQueue = [];
+        let isUploading = false;
 
         const canvas = document.getElementById('waveform');
         const canvasCtx = canvas.getContext('2d');
@@ -171,8 +213,16 @@ HTML_PAGE = """<!DOCTYPE html>
         const noiseGateSlider = document.getElementById('noise-gate');
         const gateValEl = document.getElementById('gate-val');
         const confTag = document.getElementById('confidence-tag');
+        const srTag = document.getElementById('sr-tag');
+        const latencyTag = document.getElementById('latency-tag');
 
         let accumulatedKeys = "";
+        let accumulatedText = "";
+
+        function getGateThreshold() {
+            // Range: ~0.001 (Low) to ~0.010 (Strict)
+            return 0.001 * parseInt(noiseGateSlider.value);
+        }
 
         function updateGateLabel() {
             const v = parseInt(noiseGateSlider.value);
@@ -187,6 +237,26 @@ HTML_PAGE = """<!DOCTYPE html>
             else await startListening();
         }
 
+        async function toggleShield() {
+            try {
+                const res = await fetch("/api/shield/toggle", { method: "POST" });
+                const data = await res.json();
+                updateShieldBadge(data.shield_active);
+            } catch (err) {
+                console.error("Shield toggle failed", err);
+            }
+        }
+
+        function updateShieldBadge(active) {
+            if (active) {
+                shieldStatusEl.className = "shield-badge shield-on";
+                shieldStatusEl.innerText = "SHIELD ACTIVE (JAMMED)";
+            } else {
+                shieldStatusEl.className = "shield-badge shield-off";
+                shieldStatusEl.innerText = "SHIELD OFF";
+            }
+        }
+
         async function startListening() {
             try {
                 mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -198,31 +268,71 @@ HTML_PAGE = """<!DOCTYPE html>
                     }
                 });
 
-                audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: BUFFER_SAMPLE_RATE });
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                audioContext = new AudioCtx({ sampleRate: 44100 });
+                if (audioContext.state === 'suspended') {
+                    await audioContext.resume();
+                }
+
+                actualSampleRate = audioContext.sampleRate;
+                srTag.innerText = (actualSampleRate / 1000).toFixed(1) + " kHz";
+
+                const maxPreRollSamples = Math.floor(actualSampleRate * (PRE_ROLL_MS / 1000));
+                preRollBuffer = [];
+                preRollSamplesCount = 0;
+                isCapturingBurst = false;
+                captureBuffer = [];
+
                 const source = audioContext.createMediaStreamSource(mediaStream);
-                processor = audioContext.createScriptProcessor(4096, 1, 1);
+                // Smaller 1024-sample frames (~21-23ms) eliminate lag
+                processor = audioContext.createScriptProcessor(1024, 1, 1);
                 
                 processor.onaudioprocess = (e) => {
                     if (!isListening) return;
                     const inputData = e.inputBuffer.getChannelData(0);
-                    audioBuffer.push(new Float32Array(inputData));
+                    const frameCopy = new Float32Array(inputData);
+                    drawWaveform(frameCopy);
 
-                    drawWaveform(inputData);
+                    const now = performance.now();
+                    const peak = getPeak(frameCopy);
+                    const gateThreshold = getGateThreshold();
 
-                    const totalSamples = audioBuffer.reduce((acc, chunk) => acc + chunk.length, 0);
-                    if (totalSamples >= BUFFER_SAMPLE_RATE * CHUNK_DURATION_SEC) {
-                        const merged = mergeBuffers(audioBuffer, totalSamples);
-                        audioBuffer = [];
+                    if (!isCapturingBurst) {
+                        // Maintain sliding pre-roll buffer
+                        preRollBuffer.push(frameCopy);
+                        preRollSamplesCount += frameCopy.length;
+                        while (preRollSamplesCount > maxPreRollSamples && preRollBuffer.length > 1) {
+                            const dropped = preRollBuffer.shift();
+                            preRollSamplesCount -= dropped.length;
+                        }
 
-                        // Client-side noise gate: check peak volume before sending
-                        const peak = getPeak(merged);
-                        const gateThreshold = 0.003 * (parseInt(noiseGateSlider.value) / 3.0);
-                        
                         if (peak >= gateThreshold) {
-                            micStatusEl.innerHTML = '<span class="status-dot active"></span>Click Detected';
-                            sendAudioChunk(merged);
-                        } else {
+                            // Spike detected: start instant burst capture including pre-roll
+                            isCapturingBurst = true;
+                            captureBuffer = [...preRollBuffer];
+                            preRollBuffer = [];
+                            preRollSamplesCount = 0;
+                            burstStartMs = now;
+                            lastSpikeMs = now;
+                            micStatusEl.innerHTML = '<span class="status-dot active"></span>Capturing Click...';
+                        }
+                    } else {
+                        captureBuffer.push(frameCopy);
+                        if (peak >= gateThreshold) {
+                            lastSpikeMs = now;
+                        }
+
+                        const silenceElapsed = now - lastSpikeMs;
+                        const totalElapsed = now - burstStartMs;
+
+                        if (silenceElapsed >= SILENCE_HANG_MS || totalElapsed >= MAX_BURST_MS) {
+                            const totalLen = captureBuffer.reduce((acc, c) => acc + c.length, 0);
+                            const merged = mergeBuffers(captureBuffer, totalLen);
+                            captureBuffer = [];
+                            isCapturingBurst = false;
                             micStatusEl.innerHTML = '<span class="status-dot"></span>Listening...';
+
+                            enqueueUpload(merged, actualSampleRate, gateThreshold);
                         }
                     }
                 };
@@ -233,6 +343,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 isListening = true;
                 toggleBtn.classList.add('listening');
                 toggleBtn.innerHTML = "⏹️ Stop Eavesdropping";
+                micStatusEl.innerHTML = '<span class="status-dot"></span>Listening...';
             } catch (err) {
                 alert("Microphone Access Error: " + err.message);
             }
@@ -240,6 +351,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
         function stopListening() {
             isListening = false;
+            isCapturingBurst = false;
+            captureBuffer = [];
+            preRollBuffer = [];
             if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
             if (processor) processor.disconnect();
             if (audioContext) audioContext.close();
@@ -297,22 +411,44 @@ HTML_PAGE = """<!DOCTYPE html>
             return new Blob([buffer], { type: 'audio/wav' });
         }
 
-        async function sendAudioChunk(samples) {
-            const wavBlob = encodeWAV(samples, BUFFER_SAMPLE_RATE);
+        function enqueueUpload(samples, sr, gateThreshold) {
+            uploadQueue.push({ samples, sr, gateThreshold });
+            if (!isUploading) {
+                processUploadQueue();
+            }
+        }
+
+        async function processUploadQueue() {
+            isUploading = true;
+            while (uploadQueue.length > 0) {
+                const job = uploadQueue.shift();
+                await sendAudioChunk(job.samples, job.sr, job.gateThreshold);
+            }
+            isUploading = false;
+        }
+
+        async function sendAudioChunk(samples, sr, gateThreshold) {
+            const wavBlob = encodeWAV(samples, sr);
             const formData = new FormData();
             formData.append("audio_file", wavBlob, "chunk.wav");
+            formData.append("gate_threshold", gateThreshold.toString());
 
             try {
+                const t0 = performance.now();
                 const res = await fetch("/api/predict_audio", { method: "POST", body: formData });
                 const data = await res.json();
-                
+                const rtt = Math.round(performance.now() - t0);
+                latencyTag.innerText = `${rtt} ms`;
+
                 if (data.detected_keys && data.detected_keys.length > 0) {
                     for (const k of data.detected_keys) {
                         accumulatedKeys += (k === "space" ? " " : k);
                     }
                     rawKeysEl.innerText = accumulatedKeys;
+
                     if (data.decoded_text) {
-                        decodedWordEl.innerText = data.decoded_text;
+                        accumulatedText += (accumulatedText && !accumulatedText.endsWith(" ") ? " " : "") + data.decoded_text;
+                        decodedWordEl.innerText = accumulatedText;
                     }
                     if (data.confidences && data.confidences.length > 0) {
                         const avgConf = Math.round(data.confidences.reduce((a,b)=>a+b, 0) / data.confidences.length * 100);
@@ -320,13 +456,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     }
                 }
 
-                if (data.shield_active) {
-                    shieldStatusEl.className = "shield-badge shield-on";
-                    shieldStatusEl.innerText = "SHIELD ACTIVE (JAMMED)";
-                } else {
-                    shieldStatusEl.className = "shield-badge shield-off";
-                    shieldStatusEl.innerText = "SHIELD OFF";
-                }
+                updateShieldBadge(data.shield_active);
             } catch (err) {
                 console.error("Inference request failed", err);
             }
@@ -336,26 +466,29 @@ HTML_PAGE = """<!DOCTYPE html>
             canvasCtx.fillStyle = "#000000";
             canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
             canvasCtx.lineWidth = 2;
-            canvasCtx.strokeStyle = "#58a6ff";
+            canvasCtx.strokeStyle = isCapturingBurst ? "#3fb950" : "#58a6ff";
             canvasCtx.beginPath();
             
-            const sliceWidth = canvas.width / samples.length;
+            const step = Math.max(1, Math.floor(samples.length / 128));
+            const sliceWidth = canvas.width / (samples.length / step);
             let x = 0;
-            for (let i = 0; i < samples.length; i += 8) {
+            for (let i = 0; i < samples.length; i += step) {
                 const v = samples[i] * 3.0;
                 const y = (canvas.height / 2) + (v * canvas.height / 2);
                 if (i === 0) canvasCtx.moveTo(x, y);
                 else canvasCtx.lineTo(x, y);
-                x += sliceWidth * 8;
+                x += sliceWidth;
             }
             canvasCtx.stroke();
         }
 
         function clearOutput() {
             accumulatedKeys = "";
+            accumulatedText = "";
             rawKeysEl.innerText = "_";
             decodedWordEl.innerText = "[Waiting for typing...]";
             confTag.innerText = "";
+            latencyTag.innerText = "";
         }
     </script>
 </body>
@@ -363,32 +496,29 @@ HTML_PAGE = """<!DOCTYPE html>
 """
 
 
-async def handle_home(request):
-    """Serves the mobile web page."""
-    return HTMLResponse(HTML_PAGE)
-
-
-async def handle_predict_audio(request):
-    """Processes audio chunk uploaded from phone, filters out noise, and predicts keystrokes."""
-    form = await request.form()
-    audio_field = form.get("audio_file")
-    if not audio_field:
-        return JSONResponse({"error": "No audio file uploaded"}, status_code=400)
-
-    audio_bytes = await audio_field.read()
+def _process_audio_sync(audio_bytes: bytes, gate_threshold: float) -> dict:
+    """Synchronous DSP + PyTorch CNN inference run inside threadpool."""
     audio, sr = sf.read(io.BytesIO(audio_bytes))
 
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.astype(np.float32)
 
-    # 1. Energy Silence Gate: Reject dead silence or micro-hiss
-    chunk_peak = np.max(np.abs(audio))
-    if chunk_peak < 0.003:
-        return JSONResponse({"detected_keys": [], "confidences": [], "decoded_text": "", "shield_active": shield.is_active})
+    # Normalize mobile hardware sample rates (e.g., 48000 Hz on iOS/Android) to 44100 Hz
+    if sr != SAMPLE_RATE and len(audio) > 0:
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
+        sr = SAMPLE_RATE
 
-    # 2. Detect onsets with conservative threshold
-    onsets = detect_onsets(audio, sr=sr, min_delta=0.06)
+    min_peak = max(0.0015, gate_threshold * 0.85)
+    chunk_peak = float(np.max(np.abs(audio))) if len(audio) > 0 else 0.0
+    if chunk_peak < min_peak:
+        return {"detected_keys": [], "confidences": [], "decoded_text": "", "shield_active": shield.is_active}
+
+    # Detect onsets; if burst is very short around a single spike, fall back to peak index
+    onsets = detect_onsets(audio, sr=sr, min_delta=0.05)
+    if not onsets:
+        onsets = [int(np.argmax(np.abs(audio)))]
+
     detected_keys = []
     confidences = []
     probs_list = []
@@ -396,18 +526,18 @@ async def handle_predict_audio(request):
     for onset_sample in onsets:
         slice_data = extract_click_slice(audio, onset_sample, sr=sr)
 
-        # 3. Acoustic Click Filter: Reject voice, coughs, room echo, sustained noise
-        if not is_valid_keystroke_click(slice_data, sr=sr, min_peak=0.003):
+        if not is_valid_keystroke_click(slice_data, sr=sr, min_peak=min_peak):
             continue
 
         spec = compute_melspectrogram(slice_data, sr=sr)
-        char, conf = predictor.predict_char(spec)
+        probs = predictor.predict_probs(spec)
+        idx = int(np.argmax(probs))
+        char = CLASSES[idx]
+        conf = float(probs[idx])
 
-        # 4. Confidence Gate: Reject low-confidence predictions (confused random noise)
         if conf < MIN_CONFIDENCE_THRESHOLD:
             continue
 
-        probs = predictor.predict_probs(spec)
         detected_keys.append(char)
         confidences.append(round(conf, 3))
         probs_list.append(probs)
@@ -416,12 +546,34 @@ async def handle_predict_audio(request):
     if detected_keys:
         decoded_text = decoder.decode_word(probs_list, CLASSES)
 
-    return JSONResponse({
+    return {
         "detected_keys": detected_keys,
         "confidences": confidences,
         "decoded_text": decoded_text,
-        "shield_active": shield.is_active
-    })
+        "shield_active": shield.is_active,
+    }
+
+
+async def handle_home(request):
+    """Serves the mobile web page."""
+    return HTMLResponse(HTML_PAGE)
+
+
+async def handle_predict_audio(request):
+    """Receives phone audio burst and dispatches DSP + CNN inference to threadpool."""
+    form = await request.form()
+    audio_field = form.get("audio_file")
+    if not audio_field:
+        return JSONResponse({"error": "No audio file uploaded"}, status_code=400)
+
+    try:
+        gate_threshold = float(form.get("gate_threshold", 0.003))
+    except (TypeError, ValueError):
+        gate_threshold = 0.003
+
+    audio_bytes = await audio_field.read()
+    result = await run_in_threadpool(_process_audio_sync, audio_bytes, gate_threshold)
+    return JSONResponse(result)
 
 
 async def handle_shield_toggle(request):
@@ -450,15 +602,18 @@ app.add_middleware(
 
 
 def start_server(port: int = 8000):
+    print("🔥 Warming up DSP & PyTorch inference pipeline...")
+    _warmup_pipeline()
     ip = get_local_ip()
     print("=" * 65)
-    print("🚀  ACOUSTIC KEYSTROKE SERVER (WITH NOISE REJECTION FILTER)")
+    print("🚀  ACOUSTIC KEYSTROKE SERVER (LOW-LATENCY STREAMING)")
     print("=" * 65)
-    print(f"📱 Open this link on your phone:")
+    print(f"📱 Direct local link:")
     print(f"    👉 http://{ip}:{port}")
-    print()
-    print(f"💻 Or test in your laptop browser:")
+    print(f"💻 Laptop test link:")
     print(f"    👉 http://localhost:{port}")
+    print(f"🌐 For mobile HTTPS mic access, run in another terminal:")
+    print(f"    👉 npx localtunnel --port {port}")
     print("=" * 65)
     uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
 
