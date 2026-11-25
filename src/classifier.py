@@ -142,7 +142,7 @@ def _stratified_split(per_class: dict, val_frac: float = 0.2, seed: int = 42):
     return train, val, kept
 
 
-def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-3, save_path: str = None):
+def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_path: str = None):
     """Trains the KeystrokeCNN with stratified split, class weights, and augmentation."""
     save_path = Path(save_path or (PROJECT_ROOT / "models" / "best_classifier.pt"))
     save_path.parent.mkdir(parents=True, exist_ok=True)
