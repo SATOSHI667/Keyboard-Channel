@@ -109,9 +109,15 @@ no gap). The real cause is **data leakage from how data was recorded**:
   perfectly to the key. That cheat does not exist in a new recording → 28% live.
 - Classic ML pitfall (like a model learning the scanner instead of the disease).
 
-**Honest numbers to report:**
-- Same-session validation: 99% (multi-view) vs 87% (single-phone).
-- Fresh live recording: 28% (multi-view) — the real-world generalization.
+**Honest numbers to report (measured):**
+- Same-session validation: 99% (multi-view) vs 87% (single-phone) — leaked, overstated.
+- **Cross-session validation: 65% on 5 keys (a, o, q, r, t)** — the real generalization.
+  Train 100% vs val 65% shows the true gap the naive split hid. Random = 20%, so 3.25x chance.
+  Per-key cross-session: r 94%, a 88%, o 69%, q 56%, **t 20% (weak, re-check this key)**.
+- Fresh live free-typing: ~28–42% (avg ~33%), continuous words, hardest case.
+
+The honest story is **99% → 65% → 33%**: naive validation, cross-session validation,
+live. Reporting all three (and why the 99% lies) is the rigorous way to present it.
 
 **To get a trustworthy number:** validate **across sessions**. Record each key in
 two separate sessions, train on session 1, test on session 2. That removes the
