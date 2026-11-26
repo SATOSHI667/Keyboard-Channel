@@ -21,6 +21,8 @@ keyboard-sidechannel/
 │   ├── mobile_server.py     # Real-time mobile audio streaming server & web app
 │   ├── phone_recorder.py    # Records several phones over Wi-Fi; dataset sessions and single-key takes
 │   ├── keystroke_dataset.py # Finds each key press in each phone's audio and labels the spectrograms
+│   ├── predict_session.py   # Runs the trained model on a recorded session and scores it (real-life test)
+│   ├── type_test.py         # Type a phrase; the model guesses it from the sound (typed vs heard)
 │   ├── app.py               # Streamlit live demonstration and benchmark dashboard
 │   └── generate_mock_data.py# Test dataset generator for offline development
 ├── requirements.txt         # Project dependencies

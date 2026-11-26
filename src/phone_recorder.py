@@ -99,6 +99,12 @@ STALL_S = 1.0                 # no audio for this long: the phone stopped sendin
 HELLO_TIMEOUT_S = 10
 PROGRESS_CACHE_S = 1.0
 
+LIVE_TICK_S = 0.2             # how often the live decoder scans the new audio
+LIVE_MIN_GAP_S = 0.07         # two key presses closer than this are treated as one
+LIVE_SETTLE_S = 0.08          # do not decode a click within this time of the buffer edge
+LIVE_KEEP_S = 2.0             # audio kept in the live buffer
+LIVE_GATE = 0.03              # a click slice quieter than this (raw) is ignored (noise)
+LIVE_MAX_EVENTS = 400         # keep at most this many recent decoded keys
 MAX_SESSION_S = 1800          # a dataset session stops itself after 30 minutes
 PRESS_TARGET = 150            # key presses per key for letters and space (README section 6)
 PRESS_TARGET_OTHER = 50       # digits and punctuation
@@ -371,6 +377,48 @@ def parse_hello(hello: object) -> tuple[str, int, dict, str, str]:
     return name, round(rate), settings, str(hello.get("user_agent", ""))[:300], device_id
 
 
+def _live_decode(buf: np.ndarray, base: int, sr: int, last44: int, predictor) -> tuple[list, int]:
+    """Finds new key presses in the live audio buffer and predicts each one.
+
+    Runs in a worker thread. Detection and the spectrogram match the dataset pipeline
+    (resample to 44.1 kHz, same onset and Mel settings), so the model sees the same
+    kind of input it was trained on. Returns (list of (char, confidence), new last
+    decoded sample in 44.1 kHz absolute coordinates).
+    """
+    import librosa
+
+    from src.signal_processing import (
+        SAMPLE_RATE,
+        compute_melspectrogram,
+        detect_onsets,
+        extract_click_slice,
+    )
+    if buf.size < int(0.25 * sr) or float(np.max(np.abs(buf))) < 0.01:
+        return [], last44
+    buf44 = librosa.resample(buf, orig_sr=sr, target_sr=SAMPLE_RATE) if sr != SAMPLE_RATE else buf
+    base44 = int(np.rint(base * SAMPLE_RATE / sr))
+    norm = buf44 / (np.max(np.abs(buf44)) + 1e-9)
+    onsets = detect_onsets(norm, sr=SAMPLE_RATE, min_delta=0.05)
+    gap = int(LIVE_MIN_GAP_S * SAMPLE_RATE)
+    settle = int(LIVE_SETTLE_S * SAMPLE_RATE)
+    tail = int(0.06 * SAMPLE_RATE)
+    results, new_last = [], last44
+    for o in onsets:
+        a44 = base44 + o
+        if a44 <= last44 + gap:
+            continue
+        if o + tail > buf44.size - settle:  # too close to the fresh edge; decode it next tick
+            continue
+        sl = extract_click_slice(buf44, o, sr=SAMPLE_RATE)
+        if float(np.max(np.abs(sl))) < LIVE_GATE:
+            continue
+        probs = predictor.predict_probs(compute_melspectrogram(sl, sr=SAMPLE_RATE))
+        idx = int(np.argmax(probs))
+        results.append((CLASSES[idx], float(probs[idx])))
+        new_last = a44
+    return results, new_last
+
+
 def log(message: str) -> None:
     print(time.strftime("%H:%M:%S"), message, flush=True)
 
@@ -486,6 +534,8 @@ class Recorder:
         self._save_lock = asyncio.Lock()
         self._progress: dict = {}
         self._progress_at = -math.inf
+        self.live: dict | None = None
+        self._live_task: asyncio.Task | None = None
 
     # -- phones -------------------------------------------------------------
 
@@ -554,6 +604,11 @@ class Recorder:
                 seg.peak = max(seg.peak, peak)
                 seg.chunks.write(f"{seg.samples},{now - session.t0:.6f}\n")
 
+        live = self.live
+        if live is not None and live["on"] and phone.name == live["phone"]:
+            live["pending"].append(samples)
+            live["fed"] += int(samples.size)
+
     def _segment_of(self, phone: Phone) -> Segment | None:
         session = self.session
         if session is None:
@@ -599,6 +654,8 @@ class Recorder:
             raise ValueError("A take is running. Click Stop first.")
         if self.session is not None:
             raise ValueError("A dataset session is running. Stop it first.")
+        if self.live is not None:
+            raise ValueError("The live decoder is running. Stop it first.")
         base, label = parse_key(key_raw)
         if not math.isfinite(seconds) or not 0 <= seconds <= MAX_TAKE_S:
             raise ValueError(f"Seconds must be from 0 to {MAX_TAKE_S}.")
@@ -722,11 +779,13 @@ class Recorder:
 
     # -- dataset sessions ---------------------------------------------------
 
-    async def start_session(self, typist: str, note: str) -> None:
+    async def start_session(self, typist: str, note: str, keys: list | None = None, target: int = 0) -> None:
         if self.take is not None:
             raise ValueError("A take is running. Click Stop first.")
         if self.session is not None:
             raise ValueError("A dataset session is running.")
+        if self.live is not None:
+            raise ValueError("The live decoder is running. Stop it first.")
         if not self.phones:
             raise ValueError("No phone is connected.")
         sid = "s" + time.strftime("%Y%m%d-%H%M%S")
@@ -745,6 +804,9 @@ class Recorder:
                                 "transport": p.transport} for n_, p in sorted(self.phones.items())},
             "segments": [], "duration_s": None,
         }
+        if isinstance(keys, list) and keys:  # focused mini session: only these keys
+            meta["focus_keys"] = [str(k)[:32] for k in keys][:68]
+            meta["focus_target"] = int(target) if isinstance(target, (int, float)) else 0
         (folder / "session.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         session = Session(
             id=sid, folder=folder, t0=time.monotonic(), meta=meta, phones=names,
@@ -874,6 +936,82 @@ class Recorder:
             self._dataset_at = now
         return self._dataset
 
+    # -- live decoding ------------------------------------------------------
+
+    async def start_live(self, phone_name: str = "") -> None:
+        """Starts the live decoder: predicts each key press on one phone as you type."""
+        if self.take is not None or self.session is not None:
+            raise ValueError("Stop the recording first.")
+        if self.live is not None:
+            raise ValueError("The live decoder is already running.")
+        if not self.phones:
+            raise ValueError("No phone is connected.")
+        name = phone_name if phone_name in self.phones else min(self.phones)
+        model_path = PROJECT_ROOT / "models" / "best_classifier.pt"
+        if not model_path.exists():
+            raise ValueError("No trained model yet. Train one first: python src/classifier.py --train")
+        self.live = {"on": True, "phone": name, "loading": True, "predictor": None, "classes": None,
+                     "sr": self.phones[name].sample_rate, "pending": [], "buf": np.zeros(0, dtype=np.float32),
+                     "fed": 0, "last44": -1, "events": [], "seq": 0, "error": None}
+        log(f"Live decoder: loading the model, listening to {name}")
+        await self._broadcast_state(list(self.phones.values()))
+        self._live_task = asyncio.create_task(self._live_loop(self.live))
+
+    async def stop_live(self) -> None:
+        live, self.live = self.live, None
+        if live is not None:
+            live["on"] = False
+        if self._live_task is not None and self._live_task is not asyncio.current_task():
+            self._live_task.cancel()
+        self._live_task = None
+        if self.phones:
+            await self._broadcast_state(list(self.phones.values()))
+        log("Live decoder: stopped")
+
+    async def _live_loop(self, live: dict) -> None:
+        try:
+            from src.classifier import KeystrokePredictor
+            predictor = await run_in_threadpool(KeystrokePredictor)
+            live["predictor"] = predictor
+            live["classes"] = predictor.classes
+            live["loading"] = False
+            log(f"Live decoder: model ready ({len(predictor.classes or [])} keys), decoding {live['phone']}")
+        except Exception as e:  # noqa: BLE001 - shown in the panel
+            live["error"] = f"Could not load the model: {e}"
+            live["loading"] = False
+            log(f"Live decoder: {live['error']}")
+            return
+        while self.live is live and live["on"]:
+            await asyncio.sleep(LIVE_TICK_S)
+            if live["pending"]:
+                live["buf"] = np.concatenate([live["buf"], *live["pending"]])
+                live["pending"].clear()
+            sr = live["sr"]
+            keep = int(LIVE_KEEP_S * sr)
+            if live["buf"].size > keep:  # drop old audio, keep the base index right
+                live["buf"] = live["buf"][-keep:]
+            base = live["fed"] - live["buf"].size
+            try:
+                results, new_last = await run_in_threadpool(
+                    _live_decode, live["buf"].copy(), base, sr, live["last44"], live["predictor"])
+            except Exception as e:  # noqa: BLE001
+                live["error"] = f"Decoding failed: {e}"
+                continue
+            live["last44"] = new_last
+            for char, conf in results:
+                live["seq"] += 1
+                live["events"].append({"seq": live["seq"], "char": char, "conf": round(float(conf), 2)})
+            if len(live["events"]) > LIVE_MAX_EVENTS:
+                live["events"] = live["events"][-LIVE_MAX_EVENTS:]
+
+    def _live_status(self) -> dict | None:
+        live = self.live
+        if live is None:
+            return None
+        return {"on": True, "phone": live["phone"], "loading": live["loading"], "error": live["error"],
+                "connected": live["phone"] in self.phones,
+                "classes": live["classes"], "events": live["events"][-LIVE_MAX_EVENTS:], "seq": live["seq"]}
+
     # -- status -------------------------------------------------------------
 
     def progress(self) -> dict:
@@ -947,6 +1085,8 @@ class Recorder:
             "session": session,
             "processing": self.processing,
             "last_session": self.last_session,
+            "live": self._live_status(),
+            "has_model": (PROJECT_ROOT / "models" / "best_classifier.pt").exists(),
             "dataset": self.dataset(),
             "progress": self.progress(),
             "out_dir": display_path(self.out_root),
@@ -1050,8 +1190,14 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             body = None
         if not isinstance(body, dict):
             return error("Bad request.")
+        keys = body.get("keys") if isinstance(body.get("keys"), list) else None
         try:
-            await recorder.start_session(str(body.get("typist", "")).strip(), str(body.get("note", "")).strip())
+            target = int(body.get("target", 0))
+        except (TypeError, ValueError):
+            target = 0
+        try:
+            await recorder.start_session(str(body.get("typist", "")).strip(), str(body.get("note", "")).strip(),
+                                         keys=keys, target=target)
         except ValueError as e:
             return error(str(e))
         return JSONResponse(recorder.status())
@@ -1069,6 +1215,22 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             await recorder.delete_last_session(str(body["id"]))
         except (ValueError, TypeError, KeyError) as e:
             return error(str(e) if isinstance(e, ValueError) and str(e) else "Bad request.")
+        return JSONResponse(recorder.status())
+
+    async def api_live_start(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        phone = str(body.get("phone", "")) if isinstance(body, dict) else ""
+        try:
+            await recorder.start_live(phone)
+        except ValueError as e:
+            return error(str(e))
+        return JSONResponse(recorder.status())
+
+    async def api_live_stop(request: Request):
+        await recorder.stop_live()
         return JSONResponse(recorder.status())
 
     async def input_socket(ws: WebSocket):
@@ -1134,6 +1296,8 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         Route("/api/session/start", api_session_start, methods=["POST"]),
         Route("/api/session/stop", api_session_stop, methods=["POST"]),
         Route("/api/session/delete", api_session_delete, methods=["POST"]),
+        Route("/api/live/start", api_live_start, methods=["POST"]),
+        Route("/api/live/stop", api_live_stop, methods=["POST"]),
         WebSocketRoute("/ws/phone", phone_socket),
         WebSocketRoute("/ws/input", input_socket),
     ])
@@ -1154,6 +1318,8 @@ async def serve(out_root: Path, spec_root: Path, sessions_root: Path, links: dic
     for s in servers:
         s.should_exit = True
     await asyncio.gather(*pending, return_exceptions=True)
+    if recorder.live is not None:
+        await recorder.stop_live()
     if recorder.session is not None:  # Ctrl+C during a dataset session: keep its files usable
         await recorder.stop_session()
     for task in done:
@@ -1825,6 +1991,16 @@ body { padding: 24px 16px 40px; }
 .ds-foot .hint { margin-top: 0; }
 #ds-report:not(:empty) { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .result .detail { color: var(--muted); font-size: 0.85rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.live-out {
+  margin-top: 14px; border: 1px solid var(--accent); border-radius: 12px; background: #05070a; min-height: 120px;
+  padding: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.7rem;
+  line-height: 1.5; word-break: break-word; white-space: pre-wrap; box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.live-out .lc { color: var(--bright); }
+.live-out .sp { display: inline-block; width: 0.5em; }
+.live-out .cur { background: var(--accent-bg); border-radius: 3px; box-shadow: inset 0 -3px 0 var(--accent); }
+.live-out .waiting { color: var(--muted); font-size: 1rem; }
+.live-model { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
 </style>
 </head>
 <body>
@@ -1848,6 +2024,14 @@ body { padding: 24px 16px 40px; }
         </label>
         <label>Note (optional)
           <input id="note" maxlength="300" spellcheck="false" autocomplete="off" placeholder="For example: phones on the tape marks, quiet room">
+        </label>
+      </div>
+      <div class="fields ds-fields">
+        <label>Only these keys (optional, for a mini test)
+          <input id="focus-keys" maxlength="200" spellcheck="false" autocomplete="off" placeholder="empty = full text. Example: a s d f g h j k l space">
+        </label>
+        <label>Target each
+          <input id="focus-target" type="number" min="1" max="1000" step="1" value="40">
         </label>
       </div>
       <div class="ds-start">
@@ -1876,6 +2060,32 @@ body { padding: 24px 16px 40px; }
       </div>
     </div>
     <div id="ds-report"></div>
+  </section>
+
+  <section id="live-card" class="card" hidden>
+    <h2>Live decode <span id="live-model" class="live-model"></span></h2>
+    <div id="live-idle">
+      <p class="ds-intro">Type on the keyboard. The model listens to <b id="live-phone-name">the phone</b> and shows what
+        it hears, live. It reads only the keys it was trained on.</p>
+      <div class="ds-start">
+        <button id="live-start" class="btn danger" type="button">Start live decode</button>
+        <span id="live-hint" class="empty"></span>
+      </div>
+      <p id="live-error" class="error"></p>
+    </div>
+    <div id="live-run" hidden>
+      <div class="take rec">
+        <div class="line"><span class="big">Listening to <span id="live-on-phone" class="mono"></span></span><span class="pill rec">LIVE</span></div>
+      </div>
+      <div id="live-out" class="live-out"></div>
+      <div class="ds-foot">
+        <span class="hint">Type with the keys the model knows. Each key appears as the model hears it.</span>
+        <span style="display:flex; gap:8px">
+          <button id="live-clear" class="btn small" type="button">Clear</button>
+          <button id="live-stop" class="btn" type="button">Stop</button>
+        </span>
+      </div>
+    </div>
   </section>
 
   <div class="grid">
@@ -1931,7 +2141,7 @@ const CLASSES = __CLASSES__;
 const LINKS = __LINKS__;
 const $ = (id) => document.getElementById(id);
 const keyInput = $('key'), secondsInput = $('seconds'), startBtn = $('start'), stopBtn = $('stop');
-let state = null, recording = false, busy = false, failures = 0, sessionActive = false;
+let state = null, recording = false, busy = false, failures = 0, sessionActive = false, liveActive = false;
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2031,20 +2241,21 @@ function renderKeys(s) {
   if (keyView === 'dataset') {
     const presses = (s.dataset || {}).presses || {};
     const live = (s.session || {}).key_counts || {};
+    const focus = focusStems.length ? new Set(focusStems) : null;  // mini session: only these keys
     let done = 0, nTargets = 0, haveSum = 0, targetSum = 0;
     CLASSES.forEach((c) => {
       const el = chips[c.stem];
-      const target = c.target;
+      const target = focus ? (focus.has(c.stem) ? focusTarget : 0) : c.target;
       const n = (presses[c.stem] || 0) + (live[c.stem] || 0);
       el.classList.remove('done', 'some', 'na');
       el.querySelector('.n').textContent = target ? n : '';
-      if (!target) { el.classList.add('na'); el.title = esc(c.char) + ': same physical key as another character, no separate sample'; return; }
+      if (!target) { el.classList.add('na'); el.title = focus ? esc(c.char) + ': not in this mini session' : esc(c.char) + ': same physical key as another character, no separate sample'; return; }
       nTargets++; targetSum += target; haveSum += Math.min(n, target);
       if (n >= target) { el.classList.add('done'); done++; }
       else if (n > 0) el.classList.add('some');
       el.title = esc(c.stem === 'space' ? 'space' : c.char) + ': ' + n + ' / ' + target + ' key presses';
     });
-    $('keys-done').textContent = done + ' / ' + nTargets + ' keys at target';
+    $('keys-done').textContent = done + ' / ' + nTargets + (focus ? ' mini keys at target' : ' keys at target');
     $('spec-total').textContent = Math.round(100 * haveSum / Math.max(targetSum, 1)) + '% of target';
   } else {
     const wavs = (s.progress || {}).wavs || {};
@@ -2214,7 +2425,32 @@ const PUNCT_STEMS = ['sym_minus', 'sym_equal', 'sym_bracket_open', 'sym_bracket_
   'sym_semicolon', 'sym_single_quote', 'sym_comma', 'sym_dot', 'sym_slash'];
 const RARE_STEMS = 'jqxzkvwy'.split('');
 let sinceSpecial = 0;
+// Focused session: type only a chosen set of keys (for a quick mini dataset).
+let focusChars = [], focusStems = [], focusTarget = 25;
+function parseFocus(text) {
+  const chars = [], stems = [];
+  (text || '').replace(/,/g, ' ').split(/\\s+/).forEach((tok) => {
+    if (!tok) return;
+    const add = (c) => { const k = CLASSES.find((x) => x.char === c); if (k && chars.indexOf(c) < 0) { chars.push(c); stems.push(k.stem); } };
+    const low = tok.toLowerCase();
+    if (low === 'space') add(' ');
+    else { const byStem = CLASSES.find((x) => x.stem === low); if (byStem) add(byStem.char); else for (const ch of tok) { if (CLASSES.find((x) => x.char === ch)) add(ch); } }
+  });
+  return { chars, stems };
+}
+function focusLine() {
+  const letters = focusChars.filter((c) => c !== ' ');
+  if (!letters.length) return focusChars.join(' ') || ' ';
+  const words = [], n = 4 + ((Math.random() * 3) | 0);
+  for (let i = 0; i < n; i++) {
+    let w = ''; const L = 2 + ((Math.random() * 4) | 0);
+    for (let k = 0; k < L; k++) w += letters[(Math.random() * letters.length) | 0];
+    words.push(w);
+  }
+  return words.join(' ');
+}
 function nextPromptLine() {
+  if (focusChars.length) return focusLine();  // mini session: only the chosen keys
   // Mostly natural sentences for flow; every few lines, serve the group that is most behind,
   // so rare letters, digits and punctuation reach their target instead of lagging forever.
   sinceSpecial++;
@@ -2286,10 +2522,14 @@ function reportFocus(focused) { if (sessionActive) sendInput({ type: 'focus', fo
 
 function startSession() {
   if (busy || sessionActive) return;
+  const f = parseFocus($('focus-keys').value);
+  focusChars = f.chars; focusStems = f.stems;
+  focusTarget = Math.max(1, Math.min(1000, Number($('focus-target').value) || 40));
   openInputWs();
   startPings();
   sinceSpecial = 0; newPrompt();
-  post('/api/session/start', { typist: $('typist').value, note: $('note').value });
+  post('/api/session/start', { typist: $('typist').value, note: $('note').value,
+    keys: focusStems, target: focusChars.length ? focusTarget : 0 });
 }
 function stopSession() {
   stopPings();
@@ -2318,7 +2558,7 @@ function renderDataset(s) {
   $('ds-phones').textContent = s.phones.length
     ? 'Records ' + s.phones.map((p) => p.name).join(', ') + ' at the same time.'
     : 'Connect the phones first.';
-  $('ds-start').disabled = busy || !s.phones.length || !!s.take || s.saving || !!proc;
+  $('ds-start').disabled = busy || !s.phones.length || !!s.take || !!s.live || s.saving || !!proc;
   $('ds-idle').hidden = !!ds;
   $('ds-run').hidden = !ds;
   if (ds) {
@@ -2370,19 +2610,60 @@ function renderSessionReport(s) {
   box.innerHTML = head + '<div class="' + (last.deleted ? 'deleted' : '') + '">' + body + '</div>';
 }
 
+// ---- live decode ------------------------------------------------------
+let liveClearSeq = 0;
+function liveCharHtml(ev, isLast) {
+  const op = (0.45 + 0.55 * (ev.conf || 0)).toFixed(2);
+  const cur = isLast ? ' cur' : '';
+  if (ev.char === 'space') return '<span class="sp' + cur + '"> </span>';
+  return '<span class="lc' + cur + '" style="opacity:' + op + '">' + esc(ev.char) + '</span>';
+}
+function renderLive(s) {
+  const lv = s.live;
+  $('live-card').hidden = !(s.has_model || lv);
+  if (!lv) {
+    $('live-idle').hidden = false;
+    $('live-run').hidden = true;
+    $('live-start').disabled = busy || !s.phones.length || !!s.take || !!s.session || !s.has_model;
+    $('live-phone-name').textContent = s.phones.length ? s.phones[0].name : 'the phone';
+    $('live-hint').textContent = !s.has_model ? 'Train a model first (python src/classifier.py --train).'
+      : s.phones.length ? '' : 'Connect the phone first.';
+    $('live-model').textContent = '';
+    return;
+  }
+  $('live-idle').hidden = true;
+  $('live-run').hidden = false;
+  $('live-on-phone').textContent = lv.phone + (lv.connected ? '' : ' (disconnected)');
+  $('live-model').textContent = lv.classes ? 'knows: ' + lv.classes.map((c) => c === 'space' ? 'space' : c).join(' ') : '';
+  const out = $('live-out');
+  if (lv.error) { out.innerHTML = '<span class="waiting" style="color:var(--danger)">' + esc(lv.error) + '</span>'; return; }
+  if (lv.loading) { out.innerHTML = '<span class="waiting">Loading the model...</span>'; return; }
+  const evs = (lv.events || []).filter((e) => e.seq > liveClearSeq);
+  out.innerHTML = evs.length ? evs.map((e, i) => liveCharHtml(e, i === evs.length - 1)).join('')
+    : '<span class="waiting">Start typing on the keyboard...</span>';
+  out.scrollTop = out.scrollHeight;
+}
+function startLive() { if (busy) return; post('/api/live/start', { phone: (state && state.phones[0] && state.phones[0].name) || '' }); }
+function stopLive() { post('/api/live/stop'); }
+$('live-start').addEventListener('click', startLive);
+$('live-stop').addEventListener('click', stopLive);
+$('live-clear').addEventListener('click', () => { if (state && state.live) { liveClearSeq = state.live.seq; renderLive(state); } });
+
 function render(s) {
   state = s;
   recording = !!s.take;
   sessionActive = !!s.session;
-  const blocked = recording || sessionActive || s.saving || !!s.processing;
+  liveActive = !!(s.live && s.live.on && !s.live.loading);
+  const blocked = recording || sessionActive || liveActive || s.saving || !!s.processing;
   startBtn.disabled = busy || blocked || !s.phones.length;
   stopBtn.disabled = busy || !recording;
-  keyInput.disabled = recording || sessionActive;
-  secondsInput.disabled = recording || sessionActive;
+  keyInput.disabled = recording || sessionActive || liveActive;
+  secondsInput.disabled = recording || sessionActive || liveActive;
   renderPhones(s);
   renderTake(s);
   renderLast(s);
   renderDataset(s);
+  renderLive(s);
   renderKeys(s);
 }
 
@@ -2416,6 +2697,12 @@ stopBtn.addEventListener('click', () => post('/api/stop'));
 
 // While recording, the keys you tap must not type into the page or scroll it.
 window.addEventListener('keydown', (e) => {
+  if (liveActive) {
+    if (e.key === 'Escape') { if (!busy) stopLive(); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;  // let shortcuts work
+    e.preventDefault();  // the keys are for the phone to hear, not to type into the page
+    return;
+  }
   if (sessionActive) { onSessionKeyDown(e); return; }
   if (!recording) return;
   e.preventDefault();

@@ -112,16 +112,52 @@ class KeystrokeDataset(Dataset):
         return tensor, torch.tensor(label, dtype=torch.long)
 
 
-def _collect_samples(data_dir: Path):
-    """Returns {class_idx: [filepaths]} for classes with any samples."""
+def _collect_samples(data_dir: Path, phone: str = None, session: str = None, only: set = None):
+    """Returns {class_idx: [filepaths]} for classes with any samples.
+
+    Optional filters pick a subset of the saved spectrograms:
+      phone   -> only files from this phone      (name starts with '<phone>-')
+      session -> only files from this session     (name contains '-<session>__')
+      only    -> only these classes               (set of characters, e.g. {'a','s','d'})
+    """
     per_class = {}
     for char in CLASSES:
+        if only is not None and char not in only:
+            continue
         folder = data_dir / get_safe_class_name(char)
         if folder.exists():
             files = sorted(folder.glob("*.npy"))
+            if phone:
+                files = [f for f in files if f.name.startswith(f"{phone}-")]
+            if session:
+                files = [f for f in files if f"-{session}__" in f.name]
             if files:
                 per_class[CLASS_TO_IDX[char]] = files
     return per_class
+
+
+def parse_key_set(text: str) -> set:
+    """Parses '10 keys' text like 'a s d f g h j k l space' or 'asdfghjkl' into characters."""
+    out = set()
+    for token in text.replace(",", " ").split():
+        t = token.strip()
+        low = t.lower()
+        if low in ("space", " "):
+            out.add("space" if "space" in CLASSES else " ")
+        elif low in SAFE_TO_CHAR:
+            out.add(SAFE_TO_CHAR[low])
+        elif len(t) == 1 and t in CLASS_TO_IDX:
+            out.add(t)
+        elif len(t) == 1 and low in CLASS_TO_IDX:
+            out.add(low)
+        else:
+            for ch in t:  # a run like 'asdfghjkl'
+                if ch in CLASS_TO_IDX:
+                    out.add(ch)
+    return out
+
+
+SAFE_TO_CHAR = {get_safe_class_name(c): c for c in CLASSES}
 
 
 def _stratified_split(per_class: dict, val_frac: float = 0.2, seed: int = 42):
@@ -142,14 +178,22 @@ def _stratified_split(per_class: dict, val_frac: float = 0.2, seed: int = 42):
     return train, val, kept
 
 
-def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_path: str = None):
-    """Trains the KeystrokeCNN with stratified split, class weights, and augmentation."""
+def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_path: str = None,
+                phone: str = None, session: str = None, only: set = None):
+    """Trains the KeystrokeCNN with stratified split, class weights, and augmentation.
+
+    phone/session/only limit the training data (see _collect_samples), for a focused
+    test such as a one-phone, 10-key mini dataset.
+    """
     save_path = Path(save_path or (PROJECT_ROOT / "models" / "best_classifier.pt"))
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     data_dir = PROJECT_ROOT / "data" / "spectrograms"
-    per_class = _collect_samples(data_dir)
+    per_class = _collect_samples(data_dir, phone=phone, session=session, only=only)
     total_raw = sum(len(v) for v in per_class.values())
+    if phone or session or only:
+        print(f"Filter: phone={phone or 'any'}, session={session or 'any'}, "
+              f"keys={''.join(sorted(only)) if only else 'any'}")
 
     train_samples, val_samples, kept = _stratified_split(per_class)
     dropped = [IDX_TO_CLASS[i] for i, f in per_class.items() if len(f) < MIN_SAMPLES_PER_CLASS]
@@ -220,7 +264,8 @@ def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_p
             best_val_acc = val_acc
             best_epoch = epoch
             since_best = 0
-            torch.save(model.state_dict(), str(save_path))
+            torch.save({"state_dict": model.state_dict(), "classes": kept_chars,
+                        "num_classes": NUM_CLASSES, "phone": phone, "session": session}, str(save_path))
         else:
             since_best += 1
             if since_best >= patience:
@@ -231,12 +276,25 @@ def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_p
     _per_class_report(save_path, val_samples, device)
 
 
+def load_checkpoint(path: Path, model: nn.Module, device) -> list:
+    """Loads weights saved in either format. Returns the trained class list, or None.
+
+    Old format: a raw state_dict. New format: {"state_dict", "classes", ...}.
+    """
+    obj = torch.load(str(path), map_location=device)
+    if isinstance(obj, dict) and "state_dict" in obj:
+        model.load_state_dict(obj["state_dict"])
+        return obj.get("classes")
+    model.load_state_dict(obj)
+    return None
+
+
 def _per_class_report(model_path: Path, val_samples, device):
     """Prints accuracy per key on the validation set."""
     if not val_samples:
         return
     model = KeystrokeCNN(NUM_CLASSES).to(device)
-    model.load_state_dict(torch.load(str(model_path), map_location=device))
+    load_checkpoint(model_path, model, device)
     model.eval()
 
     per = {}
@@ -264,9 +322,17 @@ class KeystrokePredictor:
         self.model = KeystrokeCNN(NUM_CLASSES).to(self.device)
         default_path = PROJECT_ROOT / "models" / "best_classifier.pt"
         target_path = Path(model_path) if model_path else default_path
+        self.classes = None       # the keys the model was trained on (None = all 68)
+        self._mask = None
         if target_path.exists():
-            self.model.load_state_dict(torch.load(str(target_path), map_location=self.device))
-            print(f"Loaded weights from {target_path}")
+            self.classes = load_checkpoint(target_path, self.model, self.device)
+            if self.classes:
+                self._mask = np.zeros(NUM_CLASSES, dtype=bool)
+                for c in self.classes:
+                    if c in CLASS_TO_IDX:
+                        self._mask[CLASS_TO_IDX[c]] = True
+            kept = f" ({len(self.classes)} keys: {''.join(self.classes)})" if self.classes else ""
+            print(f"Loaded weights from {target_path}{kept}")
         self.model.eval()
 
     def predict_probs(self, mel_spectrogram: np.ndarray) -> np.ndarray:
@@ -278,6 +344,10 @@ class KeystrokePredictor:
         with torch.no_grad():
             logits = self.model(tensor)
             probs = F.softmax(logits, dim=-1).cpu().numpy()[0]
+        if self._mask is not None:  # only predict among the keys the model was trained on
+            probs = probs * self._mask
+            total = probs.sum()
+            probs = probs / total if total > 1e-9 else probs
         return probs
 
     def predict_char(self, mel_spectrogram: np.ndarray) -> Tuple[str, float]:
@@ -291,10 +361,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--train", action="store_true", help="Train the CNN model")
     parser.add_argument("--epochs", type=int, default=60, help="Max training epochs")
+    parser.add_argument("--phone", default=None, help="Train only on this phone's samples (e.g. phone2)")
+    parser.add_argument("--session", default=None, help="Train only on this session's samples (e.g. s20261126-131332)")
+    parser.add_argument("--only", default=None, help="Train only on these keys (e.g. 'a s d f g h j k l space')")
     args = parser.parse_args()
 
     if args.train:
-        train_model(epochs=args.epochs)
+        only = parse_key_set(args.only) if args.only else None
+        train_model(epochs=args.epochs, phone=args.phone, session=args.session, only=only)
     else:
         print(f"KeystrokePredictor ready. {NUM_CLASSES} classes.")
         print("Train with: python src/classifier.py --train")
