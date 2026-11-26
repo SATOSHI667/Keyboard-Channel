@@ -41,6 +41,26 @@ model.
 Keep the balance even. Do not mix a very common key (like space) with rare ones in a mini
 test, or the model leans to the common key. The 10-letter set above is balanced.
 
+### Type a phrase and let the model guess it
+
+After you trained a mini model, you can test it like the real attack: type a phrase and
+see what the model hears from the sound alone.
+
+1. Keep the same one phone connected and in place.
+2. In the control panel, click **Start dataset session**. Type a short phrase using only
+   the keys the model knows (for the 10-letter set: letters `a d f g h j k l r s` and
+   space). You can ignore the prompt and type your own words, for example
+   `a glass flask` or `dad asks for salad`. Click **Stop**.
+3. On the laptop, run:
+   ```bash
+   python src/type_test.py
+   ```
+   It takes the newest session and prints what you typed next to what the model heard, with
+   a mark under each key (right, wrong, or not heard), and the accuracy.
+
+The model only knows the keys you trained it on, so type with those keys. To test a bigger
+model later, train on more keys and type freely.
+
 ---
 
 ## Quick start
