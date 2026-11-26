@@ -15,26 +15,36 @@ Workflow:
 WAV is easiest. M4A works only if ffmpeg is installed on this machine.
 """
 
-import sys
-import shutil
 import argparse
+import shutil
+import sys
 from pathlib import Path
+
+import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import numpy as np
-
 try:
     from src.signal_processing import (
-        detect_onsets, extract_click_slice, compute_melspectrogram,
-        is_valid_keystroke_click, get_safe_class_name, CLASSES, SAMPLE_RATE,
+        CLASSES,
+        SAMPLE_RATE,
+        compute_melspectrogram,
+        detect_onsets,
+        extract_click_slice,
+        get_safe_class_name,
+        is_valid_keystroke_click,
     )
 except ModuleNotFoundError:
     from signal_processing import (
-        detect_onsets, extract_click_slice, compute_melspectrogram,
-        is_valid_keystroke_click, get_safe_class_name, CLASSES, SAMPLE_RATE,
+        CLASSES,
+        SAMPLE_RATE,
+        compute_melspectrogram,
+        detect_onsets,
+        extract_click_slice,
+        get_safe_class_name,
+        is_valid_keystroke_click,
     )
 
 # Accept either a raw character ('a', '1') or a safe folder name ('space', 'sym_dot')
@@ -46,14 +56,13 @@ SILENCE_PEAK = 0.01  # below this, the file is basically silent (dead mic)
 
 def _find_ffmpeg():
     """System ffmpeg if on PATH, else the binary bundled with imageio-ffmpeg."""
-    import shutil as _sh
-    ff = _sh.which("ffmpeg")
+    ff = shutil.which("ffmpeg")
     if ff:
         return ff
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
+    except (ImportError, RuntimeError):  # not installed / no binary for this platform
         return None
 
 
@@ -65,7 +74,8 @@ def _load_audio(path: Path):
     if suffix in (".wav", ".flac", ".ogg"):
         audio, sr = sf.read(str(path))
     else:
-        import subprocess, tempfile, os
+        import subprocess
+        import tempfile
         ff = _find_ffmpeg()
         if not ff:
             raise RuntimeError(
@@ -73,16 +83,13 @@ def _load_audio(path: Path):
                 "  Easiest fix (no admin, no PATH):  pip install imageio-ffmpeg\n"
                 "  Then run this command again."
             )
-        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-        tmp.close()
-        try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = str(Path(tmp_dir) / "decoded.wav")
             subprocess.run(
-                [ff, "-y", "-i", str(path), "-ar", str(SAMPLE_RATE), "-ac", "1", tmp.name],
+                [ff, "-y", "-i", str(path), "-ar", str(SAMPLE_RATE), "-ac", "1", tmp],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            audio, sr = sf.read(tmp.name)
-        finally:
-            os.unlink(tmp.name)
+            audio, sr = sf.read(tmp)
 
     audio = np.asarray(audio, dtype=np.float32)
     if audio.ndim > 1:
@@ -94,8 +101,14 @@ def _load_audio(path: Path):
     return audio, sr
 
 
-def extract_file(path: Path, out_root: Path) -> dict:
-    """Slices one single-key recording into labeled spectrograms."""
+def extract_file(path: Path, out_root: Path, prefix: str | None = None) -> dict:
+    """Slices one single-key recording into labeled spectrograms.
+
+    Without prefix, files are numbered rec_0000.npy, rec_0001.npy, ... after the
+    files already in the class folder. With prefix, files are <prefix>__000.npy,
+    <prefix>__001.npy, ... and an earlier run with the same prefix is replaced,
+    so the spectrograms of one recording can be found and deleted together.
+    """
     stem = path.stem.strip().lower()
     # Allow descriptive suffixes after a hyphen, e.g. 'e-noise' -> key 'e',
     # 'sym_dot-loud' -> key 'sym_dot'. Underscore is kept (safe names use it).
@@ -116,7 +129,12 @@ def extract_file(path: Path, out_root: Path) -> dict:
     onsets = detect_onsets(audio, sr=sr, min_delta=0.06)
     class_dir = out_root / safe
     class_dir.mkdir(parents=True, exist_ok=True)
-    start_idx = len(list(class_dir.glob("*.npy")))
+    if prefix:
+        for old in class_dir.glob(f"{prefix}__*.npy"):
+            old.unlink()
+        start_idx = 0
+    else:
+        start_idx = len(list(class_dir.glob("*.npy")))
 
     saved = 0
     for on in onsets:
@@ -124,7 +142,8 @@ def extract_file(path: Path, out_root: Path) -> dict:
         if not is_valid_keystroke_click(sl, sr=sr):
             continue
         spec = compute_melspectrogram(sl, sr=sr)
-        np.save(class_dir / f"rec_{start_idx + saved:04d}.npy", spec)
+        name = f"{prefix}__{saved:03d}.npy" if prefix else f"rec_{start_idx + saved:04d}.npy"
+        np.save(class_dir / name, spec)
         saved += 1
 
     return {"file": path.name, "key": char, "onsets": len(onsets), "saved": saved, "peak": round(peak, 3)}

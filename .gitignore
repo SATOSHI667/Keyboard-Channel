@@ -25,3 +25,9 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# TLS certificates and keys for phone_recorder.py (private, never commit)
+certs/
+
+# Phone recordings from phone_recorder.py (share them as a zip, not in git)
+data/keys-dual/

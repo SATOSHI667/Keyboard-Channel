@@ -28,9 +28,10 @@ raw audio (44.1 kHz)
 - src/data_collector.py     (Member 1) sounddevice + pynput recorder. DONE.
 - src/classifier.py         (Member 2) KeystrokeCNN + training loop + predictor. DONE, untrained.
 - src/language_decoder.py   (Member 2) only greedy decode so far. Beam search TODO.
-- src/acoustic_shield.py    (Member 3) STUB. Audio loop just sleeps, produces no sound. MAIN GAP.
+- src/acoustic_shield.py    (Member 3) plays shaped noise + fake click bursts via sounddevice.OutputStream (modes pink/clicks/mixed). Works; effect on the attack not measured yet.
 - src/app.py                (Member 3) Streamlit dashboard. Accuracy numbers are hardcoded, not real.
 - src/mobile_server.py      phone web app (Starlette) that records and decodes live. DONE.
+- src/phone_recorder.py     raw audio from several phones over Wi-Fi (HTTPS page + WebSocket, own local CA in certs/) -> data/keys-dual/<phone>/<key>.wav + data/spectrograms/<key>/<phone>-<file>__NNN.npy after each take. Steps in README section 6.
 - src/generate_mock_data.py synthetic spectrograms for offline dev. DONE.
 
 ## Stack
@@ -52,8 +53,8 @@ Nothing predicts for real until someone records keystrokes and trains.
 
 ## Priorities (most useful work left)
 
-1. Implement acoustic_shield.py so it actually plays pink noise / click jamming
-   through sounddevice.OutputStream. This is the missing defense half.
+1. DONE: acoustic_shield.py plays pink noise / click jamming through
+   sounddevice.OutputStream.
 2. Wire the shield toggle in app.py and mobile_server.py to really start/stop sound.
 3. Replace the hardcoded accuracy numbers in app.py with a real benchmark
    (shield off vs shield on).
