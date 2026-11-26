@@ -104,6 +104,14 @@ LIVE_MIN_GAP_S = 0.07         # two key presses closer than this are treated as 
 LIVE_SETTLE_S = 0.08          # do not decode a click within this time of the buffer edge
 LIVE_KEEP_S = 2.0             # audio kept in the live buffer
 LIVE_GATE = 0.03              # a click slice quieter than this (raw) is ignored (noise)
+LIVE_DEDUP_S = 0.03           # the same sound found again in the next scan is skipped
+# Each key makes two sounds: the press and, about 0.1 s later, the release (the key
+# springs back). The model knows only press sounds. Measured on a real session (394
+# keys): the release is 16 dB quieter than its press (median, never under 5 dB), while
+# a fast next key is about as loud as the key before it. So a sound this soon after a
+# key and this much quieter than it is that key's release, not a new key.
+LIVE_RELEASE_WINDOW_S = 0.3
+LIVE_RELEASE_DB = 8.0
 LIVE_MAX_EVENTS = 400         # keep at most this many recent decoded keys
 MAX_SESSION_S = 1800          # a dataset session stops itself after 30 minutes
 PRESS_TARGET = 150            # key presses per key for letters and space (README section 6)
@@ -377,13 +385,20 @@ def parse_hello(hello: object) -> tuple[str, int, dict, str, str]:
     return name, round(rate), settings, str(hello.get("user_agent", ""))[:300], device_id
 
 
-def _live_decode(buf: np.ndarray, base: int, sr: int, last44: int, predictor) -> tuple[list, int]:
+def new_live_state() -> dict:
+    """Decoder memory between scans (positions in 44.1 kHz samples since the live start)."""
+    far = -(10 ** 12)
+    return {"last44": far, "press44": far, "press_db": 0.0}
+
+
+def _live_decode(buf: np.ndarray, base: int, sr: int, state: dict, predictor) -> tuple[list, dict]:
     """Finds new key presses in the live audio buffer and predicts each one.
 
     Runs in a worker thread. Detection and the spectrogram match the dataset pipeline
     (resample to 44.1 kHz, same onset and Mel settings), so the model sees the same
-    kind of input it was trained on. Returns (list of (char, confidence), new last
-    decoded sample in 44.1 kHz absolute coordinates).
+    kind of input it was trained on. The release sound of a key is recognized (soon
+    after the key and much quieter) and skipped. Returns (list of (char, confidence),
+    new state).
     """
     import librosa
 
@@ -393,30 +408,38 @@ def _live_decode(buf: np.ndarray, base: int, sr: int, last44: int, predictor) ->
         detect_onsets,
         extract_click_slice,
     )
+    st = dict(state)
     if buf.size < int(0.25 * sr) or float(np.max(np.abs(buf))) < 0.01:
-        return [], last44
+        return [], st
     buf44 = librosa.resample(buf, orig_sr=sr, target_sr=SAMPLE_RATE) if sr != SAMPLE_RATE else buf
     base44 = int(np.rint(base * SAMPLE_RATE / sr))
     norm = buf44 / (np.max(np.abs(buf44)) + 1e-9)
     onsets = detect_onsets(norm, sr=SAMPLE_RATE, min_delta=0.05)
+    dedup = int(LIVE_DEDUP_S * SAMPLE_RATE)
     gap = int(LIVE_MIN_GAP_S * SAMPLE_RATE)
+    release_window = int(LIVE_RELEASE_WINDOW_S * SAMPLE_RATE)
     settle = int(LIVE_SETTLE_S * SAMPLE_RATE)
     tail = int(0.06 * SAMPLE_RATE)
-    results, new_last = [], last44
+    results = []
     for o in onsets:
         a44 = base44 + o
-        if a44 <= last44 + gap:
-            continue
-        if o + tail > buf44.size - settle:  # too close to the fresh edge; decode it next tick
+        if a44 <= st["last44"] + dedup or a44 <= st["press44"] + gap:
+            continue  # already handled, or a bounce of the last key
+        if o + tail > buf44.size - settle:  # too close to the fresh edge; decode it next scan
             continue
         sl = extract_click_slice(buf44, o, sr=SAMPLE_RATE)
-        if float(np.max(np.abs(sl))) < LIVE_GATE:
+        peak = float(np.max(np.abs(sl)))
+        if peak < LIVE_GATE:
             continue
+        db = 20 * np.log10(peak)
+        st["last44"] = a44
+        if a44 - st["press44"] <= release_window and db <= st["press_db"] - LIVE_RELEASE_DB:
+            continue  # the release of the last key, not a new key
         probs = predictor.predict_probs(compute_melspectrogram(sl, sr=SAMPLE_RATE))
         idx = int(np.argmax(probs))
         results.append((CLASSES[idx], float(probs[idx])))
-        new_last = a44
-    return results, new_last
+        st["press44"], st["press_db"] = a44, db
+    return results, st
 
 
 def log(message: str) -> None:
@@ -952,7 +975,7 @@ class Recorder:
             raise ValueError("No trained model yet. Train one first: python src/classifier.py --train")
         self.live = {"on": True, "phone": name, "loading": True, "predictor": None, "classes": None,
                      "sr": self.phones[name].sample_rate, "pending": [], "buf": np.zeros(0, dtype=np.float32),
-                     "fed": 0, "last44": -1, "events": [], "seq": 0, "error": None}
+                     "fed": 0, "dec": new_live_state(), "events": [], "seq": 0, "error": None}
         log(f"Live decoder: loading the model, listening to {name}")
         await self._broadcast_state(list(self.phones.values()))
         self._live_task = asyncio.create_task(self._live_loop(self.live))
@@ -992,12 +1015,12 @@ class Recorder:
                 live["buf"] = live["buf"][-keep:]
             base = live["fed"] - live["buf"].size
             try:
-                results, new_last = await run_in_threadpool(
-                    _live_decode, live["buf"].copy(), base, sr, live["last44"], live["predictor"])
+                results, dec = await run_in_threadpool(
+                    _live_decode, live["buf"].copy(), base, sr, live["dec"], live["predictor"])
             except Exception as e:  # noqa: BLE001
                 live["error"] = f"Decoding failed: {e}"
                 continue
-            live["last44"] = new_last
+            live["dec"] = dec
             for char, conf in results:
                 live["seq"] += 1
                 live["events"].append({"seq": live["seq"], "char": char, "conf": round(float(conf), 2)})

@@ -52,6 +52,13 @@ type with those keys. Click **Stop** when done.
 This is the real attack in miniature: nothing is typed into the page, the text comes only
 from the sound the phone hears.
 
+Each key makes two sounds: the press, and about 0.1 s later the release (the key springs
+back). The model knows only the press, so the decoder skips the release: a sound that comes
+less than 0.3 s after a key and is at least 8 dB quieter than it. On a real session this
+removed 98% of the release sounds and no real keys. Keys the model was not trained on (for
+example Enter or Backspace) still give one letter each, because the model always picks one
+of the keys it knows.
+
 ### Type a phrase and score it
 
 You can also record a phrase and get a score, to measure how well the model did: type a
