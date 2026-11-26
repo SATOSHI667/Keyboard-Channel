@@ -41,10 +41,21 @@ model.
 Keep the balance even. Do not mix a very common key (like space) with rare ones in a mini
 test, or the model leans to the common key. The 10-letter set above is balanced.
 
-### Type a phrase and let the model guess it
+### Live decode (watch it read your typing in real time)
 
-After you trained a mini model, you can test it like the real attack: type a phrase and
-see what the model hears from the sound alone.
+After you trained a model, the control panel shows a **Live decode** card. Click **Start
+live decode**, then type on the keyboard. The laptop listens to the one connected phone,
+finds each key press in the sound as you type, runs the model, and shows the keys it hears,
+live, with the newest key highlighted. It reads only the keys the model was trained on, so
+type with those keys. Click **Stop** when done.
+
+This is the real attack in miniature: nothing is typed into the page, the text comes only
+from the sound the phone hears.
+
+### Type a phrase and score it
+
+You can also record a phrase and get a score, to measure how well the model did: type a
+phrase and see what the model hears from the sound alone.
 
 1. Keep the same one phone connected and in place.
 2. In the control panel, click **Start dataset session**. Type a short phrase using only
