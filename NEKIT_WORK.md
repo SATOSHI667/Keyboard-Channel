@@ -119,10 +119,9 @@ no gap). The real cause is **data leakage from how data was recorded**:
 The honest story is **99% → 65% → 33%**: naive validation, cross-session validation,
 live. Reporting all three (and why the 99% lies) is the rigorous way to present it.
 
-**To get a trustworthy number:** validate **across sessions**. Record each key in
-two separate sessions, train on session 1, test on session 2. That removes the
-recording-identity cheat. If multi-view still beats single-phone there, the
-result is solid. (This is a TODO.)
+**To get a trustworthy number:** validate **across sessions** — train on session 1,
+test on session 2. DONE: gives 65% on 5 keys (see §6 numbers above). Run it with:
+`python src/classifier_mv.py --train --valdir data/spectrograms_mv_valid`
 
 Framing this honestly in the report ("naive validation leaks session identity;
 cross-session and live numbers are the real ones") is a strength, not a weakness.
