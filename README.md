@@ -149,8 +149,9 @@ The page gives each phone its own name (`phone1`, `phone2`). In the control pane
 If the laptop IP changed (for example, on a different Wi-Fi), the bookmark does not work. Open the new `http://<laptop-ip>:8000` address from the terminal and tap **Open the recorder**. You do not install the certificate again.
 
 #### E. Build the dataset by natural typing (recommended)
-This is the main way to make the training data. **[docs/DATASET.md](docs/DATASET.md)** has
-the full plan: how much to record, and why to use several sessions.
+This is the main way to make the training data. **Full guide: [docs/DATASET.md](docs/DATASET.md)** -
+how to run it, how to keep the phones streaming, how much to record, and how to form and
+train the dataset. Short version below.
 
 1. Put the phones in their demo positions. Mark each one with tape and do not move it.
    Keep the names `phone1`, `phone2`, `phone3` in the same positions for the whole demo.
