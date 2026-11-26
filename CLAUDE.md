@@ -31,7 +31,8 @@ raw audio (44.1 kHz)
 - src/acoustic_shield.py    (Member 3) plays shaped noise + fake click bursts via sounddevice.OutputStream (modes pink/clicks/mixed). Works; effect on the attack not measured yet.
 - src/app.py                (Member 3) Streamlit dashboard. Accuracy numbers are hardcoded, not real.
 - src/mobile_server.py      phone web app (Starlette) that records and decodes live. DONE.
-- src/phone_recorder.py     raw audio from several phones over Wi-Fi (HTTPS page + WebSocket, own local CA in certs/) -> data/keys-dual/<phone>/<key>.wav + data/spectrograms/<key>/<phone>-<file>__NNN.npy after each take. Steps in README section 6.
+- src/phone_recorder.py     raw audio from several phones over Wi-Fi (HTTPS page + WebSocket, own local CA in certs/). Two modes: dataset sessions (natural typing, every laptop key press labeled and found in each phone's audio -> data/sessions/ + data/spectrograms/<key>/<phone>-<session>__NNN.npy) and single-key takes (-> data/keys-dual/<phone>/<key>.wav). Steps in README section 6, dataset plan in docs/DATASET.md.
+- src/keystroke_dataset.py  aligns laptop key presses to each phone's audio (clock fit + click search), labels by physical key, writes spectrograms + reports; load_multiview() for a multi-phone model.
 - src/generate_mock_data.py synthetic spectrograms for offline dev. DONE.
 
 ## Stack

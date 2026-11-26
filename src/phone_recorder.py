@@ -20,7 +20,10 @@ each take, the laptop saves one WAV file per phone and makes the spectrograms:
        http://localhost:8000 on the phone.
 
 3. Open the control panel on the laptop:  http://localhost:8000/control
-   Type the key, click Start, then tap the key about 40 times.
+   Dataset session (natural typing): click Start dataset session and type the text
+   that the page shows. Each key press is labeled with its physical key and found in
+   the audio of each phone (src/keystroke_dataset.py).
+   Single-key take: type the key, click Start, then tap the key about 40 times.
 
 The server makes its own certificates in certs/ (a local certificate authority,
 made once, and a server certificate for the current IP, renewed when necessary).
@@ -45,6 +48,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TextIO
 
 import numpy as np
 import soundfile as sf
@@ -62,6 +66,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # These imports need the path above.
 from src.extract_phone import extract_file
+from src.keystroke_dataset import (
+    CODE_TO_CLASS,
+    SESSIONS_DIR,
+    SHIFTED_CLASSES,
+    align_session,
+    delete_session,
+)
+from src.keystroke_dataset import summary as dataset_summary
 from src.signal_processing import CLASSES, get_safe_class_name
 
 DEFAULT_OUT = PROJECT_ROOT / "data" / "keys-dual"
@@ -86,6 +98,11 @@ LEVEL_HOLD_S = 0.3            # the control panel meter holds a peak this long
 STALL_S = 1.0                 # no audio for this long: the phone stopped sending
 HELLO_TIMEOUT_S = 10
 PROGRESS_CACHE_S = 1.0
+
+MAX_SESSION_S = 1800          # a dataset session stops itself after 30 minutes
+PRESS_TARGET = 150            # key presses per key for letters and space (README section 6)
+PRESS_TARGET_OTHER = 50       # digits and punctuation
+DATASET_CACHE_S = 2.0
 
 CLOSE_REPLACED = 4001         # another page connected with the same phone name
 CLOSE_REJECTED = 4002         # bad hello message
@@ -414,10 +431,52 @@ class Take:
     tracks: dict[str, Track]
 
 
+@dataclass(eq=False)
+class Segment:
+    """Audio of one phone connection in a dataset session. A reconnect starts a new segment."""
+    phone: Phone
+    file: str
+    writer: sf.SoundFile
+    chunks: TextIO            # <file>.chunks.csv: last sample of each chunk, arrival time
+    samples: int = 0
+    peak: float = 0.0
+    lost: bool = False
+
+    def close(self) -> None:
+        if not self.writer.closed:
+            self.writer.close()
+        if not self.chunks.closed:
+            self.chunks.close()
+
+
+@dataclass(eq=False)
+class Session:
+    """A dataset session: all phones record, every key press on the laptop is a label."""
+    id: str
+    folder: Path
+    t0: float                 # monotonic time of the start; all times in the files count from here
+    meta: dict
+    phones: list[str]         # phone names at the start (their positions must not change)
+    input: TextIO             # input.jsonl: key presses and clock samples from the control page
+    segments: dict[str, list[Segment]] = field(default_factory=dict)
+    presses: int = 0
+    key_counts: dict[str, int] = field(default_factory=dict)
+    down: dict[str, int] = field(default_factory=dict)   # physical key -> press number (for key up)
+    last_key: str = ""
+    focus_lost: int = 0
+
+
 class Recorder:
-    def __init__(self, out_root: Path, spec_root: Path):
+    def __init__(self, out_root: Path, spec_root: Path, sessions_root: Path = SESSIONS_DIR):
         self.out_root = out_root
         self.spec_root = spec_root
+        self.sessions_root = sessions_root
+        self.session: Session | None = None
+        self.last_session: dict | None = None
+        self.processing: dict | None = None
+        self._session_timer: asyncio.Task | None = None
+        self._dataset: dict = {}
+        self._dataset_at = -math.inf
         self.phones: dict[str, Phone] = {}
         self.take: Take | None = None
         self.last: dict | None = None
@@ -462,6 +521,11 @@ class Recorder:
         track = self._track_of(phone)
         if track is not None:
             track.lost_connection = True
+        seg = self._segment_of(phone)
+        if seg is not None:
+            seg.lost = True
+            seg.close()
+            log(f"Session {self.session.id}: {phone.name} disconnected; its file {seg.file} stops here")
 
     def on_audio(self, phone: Phone, data: bytes) -> None:
         if not data or len(data) % 4:
@@ -479,6 +543,36 @@ class Recorder:
             track.samples += samples.size
             track.peak = max(track.peak, peak)
 
+        session = self.session
+        if session is not None and phone.name in session.segments:
+            seg = self._segment_of(phone)
+            if seg is None:
+                seg = self._open_segment(session, phone)
+            if not seg.lost:
+                seg.writer.write(samples)
+                seg.samples += samples.size
+                seg.peak = max(seg.peak, peak)
+                seg.chunks.write(f"{seg.samples},{now - session.t0:.6f}\n")
+
+    def _segment_of(self, phone: Phone) -> Segment | None:
+        session = self.session
+        if session is None:
+            return None
+        segs = session.segments.get(phone.name)
+        return segs[-1] if segs and segs[-1].phone is phone else None
+
+    def _open_segment(self, session: Session, phone: Phone) -> Segment:
+        segs = session.segments[phone.name]
+        file = f"{phone.name}.wav" if not segs else f"{phone.name}-{len(segs) + 1}.wav"
+        writer = sf.SoundFile(str(session.folder / file), "w", samplerate=phone.sample_rate,
+                              channels=1, subtype="PCM_24")
+        chunks = (session.folder / f"{Path(file).stem}.chunks.csv").open("w", encoding="utf-8", newline="")
+        seg = Segment(phone, file, writer, chunks)
+        segs.append(seg)
+        if len(segs) > 1:
+            log(f"Session {session.id}: {phone.name} connected again; new file {file}")
+        return seg
+
     def _track_of(self, phone: Phone) -> Track | None:
         take = self.take
         if take is None:
@@ -488,10 +582,11 @@ class Recorder:
 
     def _state_for(self, phone: Phone) -> dict:
         in_take = self._track_of(phone) is not None
+        in_session = self.session is not None and phone.name in self.session.segments
         return {
             "type": "state",
-            "recording": in_take,
-            "key": self.take.label if in_take else None,
+            "recording": in_take or in_session,
+            "key": self.take.label if in_take else "dataset" if in_session else None,
         }
 
     async def _broadcast_state(self, phones: list[Phone]) -> None:
@@ -502,6 +597,8 @@ class Recorder:
     async def start(self, key_raw: str, seconds: float) -> None:
         if self.take is not None:
             raise ValueError("A take is running. Click Stop first.")
+        if self.session is not None:
+            raise ValueError("A dataset session is running. Stop it first.")
         base, label = parse_key(key_raw)
         if not math.isfinite(seconds) or not 0 <= seconds <= MAX_TAKE_S:
             raise ValueError(f"Seconds must be from 0 to {MAX_TAKE_S}.")
@@ -623,6 +720,160 @@ class Recorder:
                 f"peak {track.peak:.3f}{clicks}){extra}")
         return results, files
 
+    # -- dataset sessions ---------------------------------------------------
+
+    async def start_session(self, typist: str, note: str) -> None:
+        if self.take is not None:
+            raise ValueError("A take is running. Click Stop first.")
+        if self.session is not None:
+            raise ValueError("A dataset session is running.")
+        if not self.phones:
+            raise ValueError("No phone is connected.")
+        sid = "s" + time.strftime("%Y%m%d-%H%M%S")
+        folder = self.sessions_root / sid
+        n = 2
+        while folder.exists():
+            folder = self.sessions_root / f"{sid}-{n}"
+            n += 1
+        folder.mkdir(parents=True)
+        sid = folder.name
+        names = sorted(self.phones)
+        meta = {
+            "id": sid, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "typist": typist[:80], "note": note[:300],
+            "phones": names,
+            "phone_info": {n_: {"sample_rate": p.sample_rate, "settings": p.settings, "user_agent": p.user_agent,
+                                "transport": p.transport} for n_, p in sorted(self.phones.items())},
+            "segments": [], "duration_s": None,
+        }
+        (folder / "session.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        session = Session(
+            id=sid, folder=folder, t0=time.monotonic(), meta=meta, phones=names,
+            input=(folder / "input.jsonl").open("a", encoding="utf-8", buffering=1),
+            segments={name: [] for name in names},
+        )
+        self.session = session
+        self._session_timer = asyncio.create_task(self._auto_stop_session(session))
+        log(f"Session {sid}: dataset recording on {', '.join(names)}"
+            + (f" (typist {meta['typist']})" if meta["typist"] else ""))
+        await self._broadcast_state(list(self.phones.values()))
+
+    async def _auto_stop_session(self, session: Session) -> None:
+        await asyncio.sleep(MAX_SESSION_S)
+        if self.session is session:
+            log(f"Session {session.id}: {MAX_SESSION_S // 60} minutes reached, stopping")
+            await self.stop_session()
+
+    def on_input(self, message: dict, recv: float) -> None:
+        """A message from the control page: key down, key up, ping or focus change."""
+        session = self.session
+        if session is None or not isinstance(message, dict):
+            return
+        kind = message.get("type")
+        sent = message.get("sent")
+        if not isinstance(sent, (int, float)) or isinstance(sent, bool) or not math.isfinite(sent):
+            return
+        row = {"type": kind, "sent": float(sent), "recv_s": round(recv - session.t0, 6)}
+        if kind == "key":
+            code = str(message.get("code", ""))[:32]
+            down = message.get("down")
+            if not isinstance(down, (int, float)) or isinstance(down, bool):
+                return
+            press = session.presses
+            session.presses += 1
+            session.down[code] = press
+            label = CODE_TO_CLASS.get(code, "")
+            if label:
+                stem = get_safe_class_name(label)
+                session.key_counts[stem] = session.key_counts.get(stem, 0) + 1
+            session.last_key = label or code
+            row.update({"press": press, "code": code, "key": str(message.get("key", ""))[:8], "down": float(down),
+                        **{k: bool(message.get(k)) for k in ("shift", "ctrl", "alt", "meta")}})
+        elif kind == "up":
+            code = str(message.get("code", ""))[:32]
+            up = message.get("up")
+            press = session.down.pop(code, None)
+            if press is None or not isinstance(up, (int, float)) or isinstance(up, bool):
+                return
+            row.update({"press": press, "code": code, "up": float(up)})
+        elif kind == "focus":
+            focused = bool(message.get("focused"))
+            row["focused"] = focused
+            if not focused:
+                session.focus_lost += 1
+        elif kind != "ping":
+            return
+        session.input.write(json.dumps(row) + "\n")
+
+    async def stop_session(self) -> None:
+        session = self.session
+        if session is None:
+            raise ValueError("No dataset session is running.")
+        self.session = None
+        duration = time.monotonic() - session.t0
+        if self._session_timer is not None and self._session_timer is not asyncio.current_task():
+            self._session_timer.cancel()
+        self._session_timer = None
+        await self._broadcast_state(list(self.phones.values()))
+
+        segments = []
+        for name in session.phones:
+            for seg in session.segments[name]:
+                seg.close()
+                segments.append({"phone": name, "file": seg.file, "chunks": f"{Path(seg.file).stem}.chunks.csv",
+                                 "sample_rate": seg.phone.sample_rate, "seconds": round(seg.samples / seg.phone.sample_rate, 2),
+                                 "peak": round(seg.peak, 4), "lost_connection": seg.lost})
+        session.input.close()
+        meta = session.meta
+        meta.update({"duration_s": round(duration, 2), "segments": segments, "focus_lost": session.focus_lost})
+        (session.folder / "session.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        log(f"Session {session.id}: stopped after {duration / 60:.1f} min, {session.presses} key presses. "
+            "Finding them in the audio...")
+
+        self.processing = {"id": session.id, "text": "Finding the key presses in the audio"}
+
+        def run() -> dict:
+            def progress(text: str) -> None:
+                self.processing = {"id": session.id, "text": text}
+            return align_session(session.folder, self.spec_root, progress=progress)
+
+        report = {"id": session.id, "folder": display_path(session.folder), "duration_s": round(duration, 1),
+                  "presses": session.presses, "labeled": None, "results": {}, "error": None, "deleted": False,
+                  "segments": segments}
+        try:
+            meta = await run_in_threadpool(run)
+            report["labeled"] = meta.get("labeled_presses")
+            report["results"] = meta.get("results", {})
+        except Exception as e:  # noqa: BLE001 - shown in the panel; the raw files stay for a second try
+            report["error"] = (f"{type(e).__name__}: {e}. The raw files are kept. Try again with: "
+                               f"python src/keystroke_dataset.py {display_path(session.folder)}")
+            log(f"Session {session.id}: alignment failed: {report['error']}")
+        finally:
+            self.processing = None
+        self.last_session = report
+        self._dataset_at = -math.inf
+        self._progress_at = -math.inf
+        for name, r in report["results"].items():
+            warn = f" - {'; '.join(r['warnings'])}" if r["warnings"] else ""
+            log(f"Session {session.id}: {name}: {r['found']} of {r['presses']} key presses found, "
+                f"delay {r['latency_ms']} ms{warn}")
+
+    async def delete_last_session(self, sid: str) -> None:
+        last = self.last_session
+        if last is None or last["id"] != sid or last["deleted"] or self.processing:
+            raise ValueError("This session cannot be deleted any more.")
+        count = await run_in_threadpool(delete_session, self.sessions_root / sid, self.spec_root)
+        last["deleted"] = True
+        self._dataset_at = -math.inf
+        self._progress_at = -math.inf
+        log(f"Session {sid}: deleted {count} files (audio, labels and spectrograms)")
+
+    def dataset(self) -> dict:
+        now = time.monotonic()
+        if now - self._dataset_at >= DATASET_CACHE_S:
+            self._dataset = dataset_summary(self.sessions_root)
+            self._dataset_at = now
+        return self._dataset
+
     # -- status -------------------------------------------------------------
 
     def progress(self) -> dict:
@@ -665,7 +916,7 @@ class Recorder:
                 "level": 0.0 if stalled or now - p.level_at > 2 * LEVEL_HOLD_S else round(p.level, 4),
                 "stalled": stalled,
                 "silent_s": round(now - p.last_audio_at, 1) if p.last_audio_at else None,
-                "in_take": self._track_of(p) is not None,
+                "in_take": self._track_of(p) is not None or self._segment_of(p) is not None,
             })
         take = None
         if self.take is not None:
@@ -677,11 +928,26 @@ class Recorder:
                 "phones": [{"name": n, "seconds": round(tr.samples / tr.phone.sample_rate, 1),
                             "lost": tr.lost_connection} for n, tr in sorted(t.tracks.items())],
             }
+        session = None
+        if self.session is not None:
+            s = self.session
+            session = {
+                "id": s.id, "elapsed": round(now - s.t0, 1), "max_s": MAX_SESSION_S, "presses": s.presses,
+                "key_counts": s.key_counts, "last_key": s.last_key, "typist": s.meta["typist"],
+                "phones": [{"name": n, "seconds": round(sum(g.samples / g.phone.sample_rate for g in s.segments[n]), 1),
+                            "files": len(s.segments[n]),
+                            "lost": bool(s.segments[n]) and s.segments[n][-1].lost or n not in self.phones}
+                           for n in s.phones],
+            }
         return {
             "phones": phones,
             "take": take,
             "saving": self._save_lock.locked(),
             "last": self.last,
+            "session": session,
+            "processing": self.processing,
+            "last_session": self.last_session,
+            "dataset": self.dataset(),
             "progress": self.progress(),
             "out_dir": display_path(self.out_root),
             "spec_dir": display_path(self.spec_root),
@@ -693,7 +959,9 @@ class Recorder:
 # --------------------------------------------------------------------------
 
 def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: int | None) -> Starlette:
-    classes = [{"char": c, "stem": get_safe_class_name(c)} for c in CLASSES]
+    targets = {c: 0 if c in SHIFTED_CLASSES else PRESS_TARGET if len(c) == 1 and c.isalpha() or c == "space"
+               else PRESS_TARGET_OTHER for c in CLASSES}
+    classes = [{"char": c, "stem": get_safe_class_name(c), "target": targets[c]} for c in CLASSES]
     control_html = (CONTROL_HTML
                     .replace("__CLASSES__", json.dumps(classes).replace("</", "<\\/"))
                     .replace("__LINKS__", json.dumps(links).replace("</", "<\\/")))
@@ -775,6 +1043,48 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             return error(str(e) if isinstance(e, ValueError) and str(e) else "Bad request.")
         return JSONResponse(recorder.status())
 
+    async def api_session_start(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return error("Bad request.")
+        try:
+            await recorder.start_session(str(body.get("typist", "")).strip(), str(body.get("note", "")).strip())
+        except ValueError as e:
+            return error(str(e))
+        return JSONResponse(recorder.status())
+
+    async def api_session_stop(request: Request):
+        try:
+            await recorder.stop_session()
+        except ValueError as e:
+            return error(str(e))
+        return JSONResponse(recorder.status())
+
+    async def api_session_delete(request: Request):
+        try:
+            body = await request.json()
+            await recorder.delete_last_session(str(body["id"]))
+        except (ValueError, TypeError, KeyError) as e:
+            return error(str(e) if isinstance(e, ValueError) and str(e) else "Bad request.")
+        return JSONResponse(recorder.status())
+
+    async def input_socket(ws: WebSocket):
+        """Key presses of the control page. The page sends its own clock in each message."""
+        await ws.accept()
+        try:
+            while True:
+                text = await ws.receive_text()
+                recv = time.monotonic()
+                try:
+                    recorder.on_input(json.loads(text), recv)
+                except ValueError:
+                    continue
+        except (WebSocketDisconnect, RuntimeError, KeyError):
+            pass
+
     async def phone_socket(ws: WebSocket):
         await ws.accept()
         try:
@@ -821,24 +1131,31 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         Route("/api/start", api_start, methods=["POST"]),
         Route("/api/stop", api_stop, methods=["POST"]),
         Route("/api/delete-last", api_delete_last, methods=["POST"]),
+        Route("/api/session/start", api_session_start, methods=["POST"]),
+        Route("/api/session/stop", api_session_stop, methods=["POST"]),
+        Route("/api/session/delete", api_session_delete, methods=["POST"]),
         WebSocketRoute("/ws/phone", phone_socket),
+        WebSocketRoute("/ws/input", input_socket),
     ])
 
 
-async def serve(out_root: Path, spec_root: Path, links: dict, certs: Certs | None,
+async def serve(out_root: Path, spec_root: Path, sessions_root: Path, links: dict, certs: Certs | None,
                 https_port: int | None, server_args: list[dict]) -> None:
     """Runs the HTTP and HTTPS servers in one event loop, so they share the recorder.
 
     The recorder is made here, inside the running loop, because it holds asyncio objects.
     """
     threading.Thread(target=warm_up_spectrograms, daemon=True).start()
-    app = build_app(Recorder(out_root, spec_root), links, certs, https_port)
+    recorder = Recorder(out_root, spec_root, sessions_root)
+    app = build_app(recorder, links, certs, https_port)
     servers = [uvicorn.Server(uvicorn.Config(app, **kw)) for kw in server_args]
     tasks = [asyncio.create_task(s.serve()) for s in servers]
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     for s in servers:
         s.should_exit = True
     await asyncio.gather(*pending, return_exceptions=True)
+    if recorder.session is not None:  # Ctrl+C during a dataset session: keep its files usable
+        await recorder.stop_session()
     for task in done:
         task.result()
 
@@ -852,6 +1169,7 @@ def main() -> None:
                     help="Folder for the certificates that the server makes")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Folder for the WAV files")
     ap.add_argument("--spec-out", type=Path, default=DEFAULT_SPEC, help="Folder for the spectrograms")
+    ap.add_argument("--sessions", type=Path, default=SESSIONS_DIR, help="Folder for the dataset sessions")
     args = ap.parse_args()
 
     ips = local_ips()
@@ -874,7 +1192,7 @@ def main() -> None:
               f"Close it, or start with other ports (--port, --https-port).")
         sys.exit(1)
 
-    out_root, spec_root = args.out.resolve(), args.spec_out.resolve()
+    out_root, spec_root, sessions_root = args.out.resolve(), args.spec_out.resolve(), args.sessions.resolve()
     # Phones keep WebSockets open; do not wait for them longer than 2 s on Ctrl+C.
     common = {"host": "0.0.0.0", "log_level": "warning", "ws_ping_interval": 10, "ws_ping_timeout": 10,
               "timeout_graceful_shutdown": 2}
@@ -905,10 +1223,11 @@ def main() -> None:
     print()
     print(f"  WAV files:        {display_path(out_root)}/<phone>/<key>.wav")
     print(f"  Spectrograms:     {display_path(spec_root)}/<key>/<phone>-<file>__NNN.npy")
+    print(f"  Dataset sessions: {display_path(sessions_root)}/<session>/")
     print(line, flush=True)
 
     try:
-        asyncio.run(serve(out_root, spec_root, links, certs, https_port, server_args))
+        asyncio.run(serve(out_root, spec_root, sessions_root, links, certs, https_port, server_args))
     except KeyboardInterrupt:
         pass
 
@@ -1468,6 +1787,44 @@ body { padding: 24px 16px 40px; }
 .chip .n { position: absolute; top: 2px; right: 4px; font-size: 0.6rem; opacity: 0.8; }
 .legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; font-size: 0.8rem; color: var(--muted); align-items: center; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.chip.na { opacity: 0.3; }
+.seg { margin-left: auto; display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button {
+  appearance: none; font: inherit; font-size: 0.78rem; text-transform: none; letter-spacing: 0; font-weight: 600;
+  color: var(--muted); background: transparent; border: 0; padding: 4px 10px; cursor: pointer;
+}
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button.on { color: var(--bright); background: var(--card-2); }
+.ds-intro { color: var(--text); font-size: 0.92rem; margin-bottom: 14px; max-width: 760px; }
+.fields.ds-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+@media (max-width: 760px) { .fields.ds-fields { grid-template-columns: minmax(0, 1fr); } }
+.ds-start { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 12px; }
+.ds-stats { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 0.88rem; }
+.ds-stats b { color: var(--bright); font-variant-numeric: tabular-nums; }
+.typing {
+  margin-top: 14px; border: 1px solid var(--accent); border-radius: 12px; background: #05070a;
+  padding: 18px 18px 14px; box-shadow: 0 0 0 3px var(--accent-bg);
+}
+.typing.blurred { border-color: var(--border); box-shadow: none; opacity: 0.6; }
+.prompt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.45rem; line-height: 1.55;
+  color: var(--muted); white-space: pre-wrap; word-break: break-word; min-height: 1.55em;
+}
+.prompt .ok { color: var(--bright); }
+.prompt .bad { color: var(--danger); background: var(--danger-bg); border-radius: 3px; }
+.prompt .cur { box-shadow: inset 0 -3px 0 var(--accent); color: var(--bright); }
+.prompt-next {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1rem; color: #6e7681;
+  margin-top: 8px; white-space: pre-wrap; word-break: break-word;
+}
+.focus-warn {
+  margin-top: 10px; padding: 10px 14px; border-radius: 10px; background: var(--warn-bg); color: var(--warn);
+  font-weight: 600; cursor: pointer;
+}
+.ds-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.ds-foot .hint { margin-top: 0; }
+#ds-report:not(:empty) { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.result .detail { color: var(--muted); font-size: 0.85rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -1480,9 +1837,50 @@ body { padding: 24px 16px 40px; }
     <span id="server" class="pill">Connecting</span>
   </header>
 
+  <section id="ds-card" class="card">
+    <h2>Create dataset <span id="ds-total" class="count"></span></h2>
+    <div id="ds-idle">
+      <p class="ds-intro">Type normal text on this laptop while all phones record. Each key press becomes a labeled
+        sample for each phone. The label is the physical key that you press, so typing mistakes are OK.</p>
+      <div class="fields ds-fields">
+        <label>Typist
+          <input id="typist" maxlength="80" spellcheck="false" autocomplete="off" placeholder="Name of the person who types">
+        </label>
+        <label>Note (optional)
+          <input id="note" maxlength="300" spellcheck="false" autocomplete="off" placeholder="For example: phones on the tape marks, quiet room">
+        </label>
+      </div>
+      <div class="ds-start">
+        <button id="ds-start" class="btn danger" type="button">Start dataset session</button>
+        <span id="ds-phones" class="empty"></span>
+      </div>
+      <p id="ds-error" class="error"></p>
+    </div>
+    <div id="ds-run" hidden>
+      <div class="take rec">
+        <div class="line"><span id="ds-time" class="big">0:00</span><span class="pill rec">REC dataset</span></div>
+        <div class="ds-stats">
+          <span><b id="ds-presses">0</b> key presses</span>
+          <span>Last key <b id="ds-last" class="mono">-</b></span>
+          <span id="ds-per"></span>
+        </div>
+      </div>
+      <div id="typing" class="typing">
+        <div id="prompt" class="prompt"></div>
+        <div id="prompt-next" class="prompt-next"></div>
+      </div>
+      <div id="focus-warn" class="focus-warn" hidden>This window does not get the key presses now. Click here, then type again.</div>
+      <div class="ds-foot">
+        <span class="hint">Type the text at your normal speed. Enter: next line. Backspace: correct a mistake.</span>
+        <button id="ds-stop" class="btn" type="button">Stop session</button>
+      </div>
+    </div>
+    <div id="ds-report"></div>
+  </section>
+
   <div class="grid">
     <section class="card">
-      <h2>Record</h2>
+      <h2>Record a single key</h2>
       <form id="form" autocomplete="off">
         <div class="fields">
           <label>Key
@@ -1520,14 +1918,11 @@ body { padding: 24px 16px 40px; }
   </div>
 
   <section class="card">
-    <h2>Keys <span id="keys-done" class="count">0</span><span id="spec-total" class="count"></span></h2>
+    <h2>Keys <span id="keys-done" class="count">0</span><span id="spec-total" class="count"></span>
+      <span class="seg"><button type="button" data-view="dataset" class="on">Dataset</button><button type="button" data-view="takes">Single-key takes</button></span>
+    </h2>
     <div id="keys" class="keys"></div>
-    <div class="legend">
-      <span><i style="background: var(--success)"></i>All connected phones have it</span>
-      <span><i style="background: var(--warn)"></i>Some phones have it</span>
-      <span><i style="background: var(--border)"></i>Not recorded</span>
-      <span>Small number: spectrograms of the key</span>
-    </div>
+    <div id="legend" class="legend"></div>
   </section>
 </div>
 
@@ -1536,7 +1931,7 @@ const CLASSES = __CLASSES__;
 const LINKS = __LINKS__;
 const $ = (id) => document.getElementById(id);
 const keyInput = $('key'), secondsInput = $('seconds'), startBtn = $('start'), stopBtn = $('stop');
-let state = null, recording = false, busy = false, failures = 0;
+let state = null, recording = false, busy = false, failures = 0, sessionActive = false;
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1579,6 +1974,7 @@ function flagHtml(label, value) {
 
 // ---- key grid ---------------------------------------------------------
 const chips = {};
+let keyView = 'dataset';
 (function buildKeys() {
   const grid = $('keys');
   CLASSES.forEach((c) => {
@@ -1586,9 +1982,16 @@ const chips = {};
     b.type = 'button';
     b.className = 'chip' + (c.stem === 'space' ? ' wide' : '');
     b.innerHTML = esc(c.stem === 'space' ? 'space' : c.char) + '<span class="n"></span>';
-    b.addEventListener('click', () => { if (recording) return; keyInput.value = c.stem === 'space' ? 'space' : c.char; markSelected(); keyInput.focus(); });
+    b.addEventListener('click', () => { if (recording || sessionActive) return; keyInput.value = c.stem === 'space' ? 'space' : c.char; markSelected(); keyInput.focus(); });
     grid.appendChild(b);
     chips[c.stem] = b;
+  });
+  document.querySelectorAll('.seg [data-view]').forEach((b) => {
+    b.addEventListener('click', () => {
+      keyView = b.dataset.view;
+      document.querySelectorAll('.seg [data-view]').forEach((o) => o.classList.toggle('on', o === b));
+      if (state) renderKeys(state);
+    });
   });
 })();
 
@@ -1608,25 +2011,60 @@ function markSelected() {
 }
 keyInput.addEventListener('input', markSelected);
 
+const LEGENDS = {
+  dataset: '<span><i style="background: var(--success)"></i>Target reached</span>' +
+    '<span><i style="background: var(--warn)"></i>Started</span>' +
+    '<span><i style="background: var(--border)"></i>None yet</span>' +
+    '<span><i style="background: var(--card-2)"></i>Not a physical key (shares a key, same sound)</span>' +
+    '<span>Number: key presses typed for this key (each gives one sample per phone)</span>',
+  takes: '<span><i style="background: var(--success)"></i>All connected phones have a take</span>' +
+    '<span><i style="background: var(--warn)"></i>Some phones have a take</span>' +
+    '<span><i style="background: var(--border)"></i>No take</span>' +
+    '<span>Number: spectrograms of the key</span>',
+};
+
 function renderKeys(s) {
-  const wavs = (s.progress || {}).wavs || {};
+  $('legend').innerHTML = LEGENDS[keyView];
   const specs = (s.progress || {}).spectrograms || {};
-  const connected = s.phones.map((p) => p.name);
-  const target = connected.length ? connected : Object.keys(wavs);
-  let done = 0, totalSpecs = 0;
-  CLASSES.forEach((c) => {
-    const el = chips[c.stem];
-    const have = target.filter((f) => (wavs[f] || {})[c.stem]);
-    const n = specs[c.stem] || 0;
-    totalSpecs += n;
-    el.classList.toggle('done', target.length > 0 && have.length === target.length);
-    el.classList.toggle('some', have.length > 0 && have.length < target.length);
-    if (target.length > 0 && have.length === target.length) done++;
-    el.querySelector('.n').textContent = n ? n : '';
-    el.title = target.map((f) => f + ': ' + ((wavs[f] || {})[c.stem] || 0) + ' WAV file(s)').concat([n + ' spectrogram(s)']).join('\\n');
-  });
-  $('keys-done').textContent = done + ' / ' + CLASSES.length + ' keys';
-  $('spec-total').textContent = totalSpecs + ' spectrograms';
+  let totalSpecs = 0;
+  CLASSES.forEach((c) => { totalSpecs += specs[c.stem] || 0; });
+  if (keyView === 'dataset') {
+    const presses = (s.dataset || {}).presses || {};
+    const live = (s.session || {}).key_counts || {};
+    let done = 0, nTargets = 0, haveSum = 0, targetSum = 0;
+    CLASSES.forEach((c) => {
+      const el = chips[c.stem];
+      const target = c.target;
+      const n = (presses[c.stem] || 0) + (live[c.stem] || 0);
+      el.classList.remove('done', 'some', 'na');
+      el.querySelector('.n').textContent = target ? n : '';
+      if (!target) { el.classList.add('na'); el.title = esc(c.char) + ': same physical key as another character, no separate sample'; return; }
+      nTargets++; targetSum += target; haveSum += Math.min(n, target);
+      if (n >= target) { el.classList.add('done'); done++; }
+      else if (n > 0) el.classList.add('some');
+      el.title = esc(c.stem === 'space' ? 'space' : c.char) + ': ' + n + ' / ' + target + ' key presses';
+    });
+    $('keys-done').textContent = done + ' / ' + nTargets + ' keys at target';
+    $('spec-total').textContent = Math.round(100 * haveSum / Math.max(targetSum, 1)) + '% of target';
+  } else {
+    const wavs = (s.progress || {}).wavs || {};
+    const connected = s.phones.map((p) => p.name);
+    const target = connected.length ? connected : Object.keys(wavs);
+    let done = 0;
+    CLASSES.forEach((c) => {
+      const el = chips[c.stem];
+      const have = target.filter((f) => (wavs[f] || {})[c.stem]);
+      const n = specs[c.stem] || 0;
+      el.classList.remove('done', 'some', 'na');
+      el.classList.toggle('done', target.length > 0 && have.length === target.length);
+      el.classList.toggle('some', have.length > 0 && have.length < target.length);
+      if (target.length > 0 && have.length === target.length) done++;
+      el.querySelector('.n').textContent = n ? n : '';
+      el.title = target.map((f) => f + ': ' + ((wavs[f] || {})[c.stem] || 0) + ' WAV file(s)').concat([n + ' spectrogram(s)']).join('\\n');
+    });
+    $('keys-done').textContent = done + ' / ' + CLASSES.length + ' keys';
+    $('spec-total').textContent = totalSpecs + ' spectrograms';
+  }
 }
 
 // ---- phones -----------------------------------------------------------
@@ -1722,16 +2160,229 @@ $('last').addEventListener('click', (e) => {
   }
 });
 
+// ---- dataset session --------------------------------------------------
+const SENTENCES = [
+  'the quick brown fox jumps over the lazy dog',
+  'pack my box with five dozen liquor jugs',
+  'how vexingly quick daft zebras jump',
+  'the five boxing wizards jump quickly',
+  'sphinx of black quartz judge my vow',
+  'we promptly judged antique ivory buckles for the next prize',
+  'a wizard job is to vex chumps quickly in fog',
+  'jackdaws love my big sphinx of quartz',
+  'the job requires extra pluck and zeal from every young wage earner',
+  'bright vixens jump dozy fowl quack',
+  'quick zephyrs blow vexing daft jim',
+  'two driven jocks help fax my big quiz',
+];
+const RARE = [  // dense in the letters natural English almost never gives (j q x z k v w y)
+  'jazzy foxes quiz vexed wizards quickly',
+  'the lazy major vowed to fix my jinxed quartz box',
+  'buzzing zebras vex quick jumpy jackals',
+  'a quirky klutz waxed the jolly viking kayak',
+  'vexing jackdaws zigzag by the quiet foxy wizard',
+  'quack jinx vow zeal keg wyvern jazz',
+  'exquisite jonquils vex the puzzled zookeeper',
+  'kooky wizards juggle vivid quartz jigsaws',
+];
+const DIGITS = [
+  'order 1024 units at 37 each by 09 05 2026',
+  '7 times 8 is 56 and 6 times 9 is 54 and 3 times 4 is 12',
+  'call 071 234 8890 then room 405 at 6 30 and 2 15',
+  'items 1 2 3 4 5 6 7 8 9 and 0 are all ready to go',
+];
+const PUNCT = [
+  "it's a well made plan; however, we must re check it.",
+  'files: a.txt, b.log, c/data.csv - keep them all.',
+  "don't forget: bread, eggs, milk; and more.",
+  'use the path /home/user/work = done [ok]; next.',
+];
+// Which keys the current session still needs most, from the live counts and the targets.
+function keyDeficit(group) {
+  const live = (state && state.session && state.session.key_counts) || {};
+  const done = (state && state.dataset && state.dataset.presses) || {};
+  let worst = 0;
+  CLASSES.forEach((c) => {
+    if (!c.target || group.indexOf(c.stem) < 0) return;
+    const have = (live[c.stem] || 0) + (done[c.stem] || 0);
+    worst = Math.max(worst, (c.target - have) / c.target);
+  });
+  return worst;  // 0 = all reached, 1 = none yet
+}
+const DIGIT_STEMS = '0123456789'.split('');
+const PUNCT_STEMS = ['sym_minus', 'sym_equal', 'sym_bracket_open', 'sym_bracket_close', 'sym_backslash',
+  'sym_semicolon', 'sym_single_quote', 'sym_comma', 'sym_dot', 'sym_slash'];
+const RARE_STEMS = 'jqxzkvwy'.split('');
+let sinceSpecial = 0;
+function nextPromptLine() {
+  // Mostly natural sentences for flow; every few lines, serve the group that is most behind,
+  // so rare letters, digits and punctuation reach their target instead of lagging forever.
+  sinceSpecial++;
+  if (sinceSpecial >= 2) {
+    const groups = [[DIGIT_STEMS, DIGITS], [PUNCT_STEMS, PUNCT], [RARE_STEMS, RARE]];
+    let best = null, bestD = 0.15;  // only break the flow if a group is clearly behind
+    groups.forEach(([stems, lines]) => { const d = keyDeficit(stems); if (d > bestD) { bestD = d; best = lines; } });
+    if (best) { sinceSpecial = 0; return best[(Math.random() * best.length) | 0]; }
+  }
+  return SENTENCES[(Math.random() * SENTENCES.length) | 0];
+}
+let promptLine = '', promptNext = '', typed = 0;
+function setPrompt() {
+  const line = promptLine;
+  let html = '';
+  for (let i = 0; i < line.length; i++) {
+    const cls = i < typed ? 'ok' : i === typed ? 'cur' : '';
+    const ch = line[i] === ' ' ? '\\u00a0' : esc(line[i]);
+    html += cls ? '<span class="' + cls + '">' + ch + '</span>' : ch;
+  }
+  if (typed >= line.length) html += '<span class="cur">\\u21b5</span>';  // return symbol
+  $('prompt').innerHTML = html || '&nbsp;';
+  $('prompt-next').textContent = promptNext;
+}
+function newPrompt() { promptLine = nextPromptLine(); promptNext = nextPromptLine(); typed = 0; setPrompt(); }
+function advancePrompt() { promptLine = promptNext; promptNext = nextPromptLine(); typed = 0; setPrompt(); }
+
+// Key presses go to the server over a WebSocket, each stamped with this page's clock.
+let inputWs = null, pingTimer = null;
+function openInputWs() {
+  try {
+    inputWs = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/input');
+  } catch (e) { inputWs = null; return; }
+  inputWs.onclose = () => { inputWs = null; };
+}
+function sendInput(obj) {
+  if (!inputWs || inputWs.readyState !== 1) return;
+  obj.sent = performance.now();
+  try { inputWs.send(JSON.stringify(obj)); } catch (e) {}
+}
+function startPings() { stopPings(); pingTimer = setInterval(() => sendInput({ type: 'ping' }), 400); }
+function stopPings() { if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } }
+
+function onSessionKeyDown(e) {
+  if (e.key === 'Escape') { if (!busy) stopSession(); return; }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;  // let shortcuts (copy, reload) work
+  e.preventDefault();
+  if (e.repeat) return;  // a held key makes one sound, record it once
+  sendInput({ type: 'key', code: e.code, key: e.key.length === 1 ? e.key : '', down: performance.now(),
+              shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey });
+  // Advance the prompt so the typist has something to follow. It never blocks typing.
+  if (e.key === 'Backspace') { if (typed > 0) typed--; setPrompt(); return; }
+  if (e.key === 'Enter') { advancePrompt(); return; }
+  if (e.key.length === 1) {
+    if (typed < promptLine.length && e.key === promptLine[typed]) { typed++; }
+    else if (typed < promptLine.length) { typed++; }  // wrong key still moves on; the label is the real key
+    if (typed >= promptLine.length) { /* wait for Enter or Space */ }
+    if (e.key === ' ' && typed >= promptLine.length) { advancePrompt(); return; }
+    setPrompt();
+  }
+}
+function onSessionKeyUp(e) {
+  if (!sessionActive) return;
+  if (e.key.length === 1 || ['Enter', 'Backspace', 'Space', 'Tab'].includes(e.key) || e.code) {
+    sendInput({ type: 'up', code: e.code, up: performance.now() });
+  }
+}
+function reportFocus(focused) { if (sessionActive) sendInput({ type: 'focus', focused: focused }); }
+
+function startSession() {
+  if (busy || sessionActive) return;
+  openInputWs();
+  startPings();
+  sinceSpecial = 0; newPrompt();
+  post('/api/session/start', { typist: $('typist').value, note: $('note').value });
+}
+function stopSession() {
+  stopPings();
+  if (inputWs) { try { inputWs.close(); } catch (e) {} inputWs = null; }
+  post('/api/session/stop');
+}
+$('ds-start').addEventListener('click', startSession);
+$('ds-stop').addEventListener('click', stopSession);
+$('typing').addEventListener('click', () => { if (sessionActive) window.focus(); });
+$('focus-warn').addEventListener('click', () => window.focus());
+window.addEventListener('blur', () => reportFocus(false));
+window.addEventListener('focus', () => reportFocus(true));
+$('ds-report').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-del-session]');
+  if (!b || busy) return;
+  if (confirm('Delete session ' + b.dataset.delSession + '? This deletes its audio, labels and all its spectrograms.')) {
+    post('/api/session/delete', { id: b.dataset.delSession });
+  }
+});
+
+function fmtTime(s) { const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+let dsRunShown = false;
+function renderDataset(s) {
+  const ds = s.session, proc = s.processing;
+  $('ds-total').textContent = ((s.dataset || {}).sessions || 0) + ' sessions';
+  $('ds-phones').textContent = s.phones.length
+    ? 'Records ' + s.phones.map((p) => p.name).join(', ') + ' at the same time.'
+    : 'Connect the phones first.';
+  $('ds-start').disabled = busy || !s.phones.length || !!s.take || s.saving || !!proc;
+  $('ds-idle').hidden = !!ds;
+  $('ds-run').hidden = !ds;
+  if (ds) {
+    if (!dsRunShown) { dsRunShown = true; window.focus(); }
+    $('ds-time').textContent = fmtTime(ds.elapsed);
+    $('ds-presses').textContent = ds.presses;
+    $('ds-last').textContent = ds.last_key || '-';
+    $('ds-per').innerHTML = ds.phones.map((p) => esc(p.name) + ' <b>' + p.seconds.toFixed(0) + 's</b>' + (p.lost ? ' (lost)' : '')).join(' \\u00b7 ');
+    $('focus-warn').hidden = document.hasFocus();
+    $('typing').classList.toggle('blurred', !document.hasFocus());
+  } else {
+    dsRunShown = false;
+  }
+  renderSessionReport(s);
+}
+
+let reportShown = null;
+function renderSessionReport(s) {
+  const box = $('ds-report');
+  if (s.processing) {
+    reportShown = 'proc:' + s.processing.text;
+    box.innerHTML = '<div class="result"><div class="head"><span>Processing session ' + esc(s.processing.id) +
+      '</span></div><div class="detail">' + esc(s.processing.text) + '... Keep this page open.</div></div>';
+    return;
+  }
+  const last = s.last_session;
+  const sig = JSON.stringify(last);
+  if (sig === reportShown) return;
+  reportShown = sig;
+  if (!last) { box.innerHTML = ''; return; }
+  const head = '<div class="last-head"><span>Session ' + esc(last.id) + ' \\u00b7 ' + (last.labeled || 0) +
+    ' labeled key presses \\u00b7 ' + fmtTime(last.duration_s) + '</span>' +
+    (last.deleted ? '<span class="pill">Deleted</span>'
+      : '<button class="btn small danger-outline" type="button" data-del-session="' + esc(last.id) + '">Delete session</button>') + '</div>';
+  let body;
+  if (last.error) {
+    body = '<ul><li>' + esc(last.error) + '</li></ul>';
+  } else {
+    body = Object.entries(last.results || {}).map(([name, r]) => {
+      const warn = (r.warnings || []).length ? '<ul>' + r.warnings.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul>'
+        : '<div class="ok-line">OK</div>';
+      return '<div class="result"><div class="head"><span>' + esc(name) + '</span><span>' + r.found + ' / ' + r.presses +
+        ' found</span></div><div class="detail">delay ' + (r.latency_ms == null ? '?' : r.latency_ms + ' ms') +
+        ' \\u00b7 jitter ' + (r.spread_ms == null ? '?' : '\\u00b1' + r.spread_ms + ' ms') +
+        ' \\u00b7 clock ' + (r.drift_ppm == null ? '?' : r.drift_ppm + ' ppm') +
+        ' \\u00b7 ' + (r.valid_clicks || 0) + ' pass the click filter</div>' + warn + '</div>';
+    }).join('');
+  }
+  box.innerHTML = head + '<div class="' + (last.deleted ? 'deleted' : '') + '">' + body + '</div>';
+}
+
 function render(s) {
   state = s;
   recording = !!s.take;
-  startBtn.disabled = busy || recording || s.saving || !s.phones.length;
+  sessionActive = !!s.session;
+  const blocked = recording || sessionActive || s.saving || !!s.processing;
+  startBtn.disabled = busy || blocked || !s.phones.length;
   stopBtn.disabled = busy || !recording;
-  keyInput.disabled = recording;
-  secondsInput.disabled = recording;
+  keyInput.disabled = recording || sessionActive;
+  secondsInput.disabled = recording || sessionActive;
   renderPhones(s);
   renderTake(s);
   renderLast(s);
+  renderDataset(s);
   renderKeys(s);
 }
 
@@ -1765,11 +2416,13 @@ stopBtn.addEventListener('click', () => post('/api/stop'));
 
 // While recording, the keys you tap must not type into the page or scroll it.
 window.addEventListener('keydown', (e) => {
+  if (sessionActive) { onSessionKeyDown(e); return; }
   if (!recording) return;
   e.preventDefault();
   e.stopPropagation();
   if (e.key === 'Escape' && !e.repeat && !busy) post('/api/stop');
 }, true);
+window.addEventListener('keyup', (e) => { if (sessionActive) onSessionKeyUp(e); }, true);
 
 async function poll() {
   try {
@@ -1783,6 +2436,8 @@ async function poll() {
       $('server').className = 'pill bad';
       $('server').textContent = 'Server stopped';
       recording = false;
+      if (sessionActive) { sessionActive = false; stopPings(); if (inputWs) { try { inputWs.close(); } catch (err) {} inputWs = null; } }
+      $('ds-start').disabled = true;
       startBtn.disabled = stopBtn.disabled = true;
       keyInput.disabled = secondsInput.disabled = false;
       $('phone-count').textContent = '0';
