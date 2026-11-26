@@ -11,6 +11,38 @@ one labeled sample for each phone.
 
 ---
 
+## Mini test with one phone (validate the whole flow first)
+
+Before the full dataset, do a small end-to-end test: record a few keys with one phone,
+train, and see the model predict. This checks that record -> align -> train -> predict
+works, in about 15 minutes.
+
+1. Connect **one** phone (the best one from your tests, for example phone2). Keep it awake
+   and in the foreground (see "Keep the phones streaming").
+2. In the **Create dataset** card, fill **Only these keys** with 10 keys and set **Target
+   each** to about 40. Use 10 letters for a clean, balanced test, for example:
+   `a s d f g h j k l r`. The typing prompt then uses only those keys.
+3. Click **Start dataset session**, type the prompt until the 10 keys are green in the grid
+   (Dataset view), then **Stop**. Note the session id (for example `s20261126-131332`).
+4. Record a **second** short session the same way (same phone, same keys, target about 15).
+   This one is only for the test, so the model is tested on new audio it did not train on.
+5. On the laptop, train on the first session and test on the second:
+   ```bash
+   python src/classifier.py --train --phone phone2 --session <first-session-id>
+   python src/predict_session.py data/sessions/<second-session-id> --phone phone2
+   ```
+   `predict_session.py` prints the accuracy per key and the common mistakes.
+
+What to expect: with about 40 presses per key from one phone, the model learns the keys
+well above chance (10 keys: chance is 10%). It is a flow test, not the final accuracy. The
+full dataset (next sections, all keys, 3 phones, several sessions) is what makes a strong
+model.
+
+Keep the balance even. Do not mix a very common key (like space) with rare ones in a mini
+test, or the model leans to the common key. The 10-letter set above is balanced.
+
+---
+
 ## Quick start
 
 On the laptop (the phones and the laptop on the same Wi-Fi):
@@ -181,6 +213,23 @@ python src/classifier.py --train
 It reads `data/spectrograms/`. For a model that uses the 3 phones together at the same key
 press, `keystroke_dataset.load_multiview()` returns the aligned views, the labels and the
 session groups (use the groups for a split by session).
+
+**Train on part of the data.** For a focused test, limit the training set:
+```bash
+python src/classifier.py --train --phone phone2 --session <session-id> --only "a s d f g h j k l r"
+```
+- `--phone`   only this phone's samples
+- `--session` only this session's samples
+- `--only`    only these keys
+
+The model remembers which keys it was trained on, so later it only predicts among them.
+
+**Test the model on a recording** (the real-life test):
+```bash
+python src/predict_session.py data/sessions/<session-id> --phone phone2
+```
+Use a session the model did **not** train on, so the result is honest. It prints the
+accuracy per key and the common mistakes.
 
 ## Share and keep the data
 

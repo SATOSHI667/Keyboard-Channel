@@ -722,7 +722,7 @@ class Recorder:
 
     # -- dataset sessions ---------------------------------------------------
 
-    async def start_session(self, typist: str, note: str) -> None:
+    async def start_session(self, typist: str, note: str, keys: list | None = None, target: int = 0) -> None:
         if self.take is not None:
             raise ValueError("A take is running. Click Stop first.")
         if self.session is not None:
@@ -745,6 +745,9 @@ class Recorder:
                                 "transport": p.transport} for n_, p in sorted(self.phones.items())},
             "segments": [], "duration_s": None,
         }
+        if isinstance(keys, list) and keys:  # focused mini session: only these keys
+            meta["focus_keys"] = [str(k)[:32] for k in keys][:68]
+            meta["focus_target"] = int(target) if isinstance(target, (int, float)) else 0
         (folder / "session.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         session = Session(
             id=sid, folder=folder, t0=time.monotonic(), meta=meta, phones=names,
@@ -1050,8 +1053,14 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             body = None
         if not isinstance(body, dict):
             return error("Bad request.")
+        keys = body.get("keys") if isinstance(body.get("keys"), list) else None
         try:
-            await recorder.start_session(str(body.get("typist", "")).strip(), str(body.get("note", "")).strip())
+            target = int(body.get("target", 0))
+        except (TypeError, ValueError):
+            target = 0
+        try:
+            await recorder.start_session(str(body.get("typist", "")).strip(), str(body.get("note", "")).strip(),
+                                         keys=keys, target=target)
         except ValueError as e:
             return error(str(e))
         return JSONResponse(recorder.status())
@@ -1850,6 +1859,14 @@ body { padding: 24px 16px 40px; }
           <input id="note" maxlength="300" spellcheck="false" autocomplete="off" placeholder="For example: phones on the tape marks, quiet room">
         </label>
       </div>
+      <div class="fields ds-fields">
+        <label>Only these keys (optional, for a mini test)
+          <input id="focus-keys" maxlength="200" spellcheck="false" autocomplete="off" placeholder="empty = full text. Example: a s d f g h j k l space">
+        </label>
+        <label>Target each
+          <input id="focus-target" type="number" min="1" max="1000" step="1" value="40">
+        </label>
+      </div>
       <div class="ds-start">
         <button id="ds-start" class="btn danger" type="button">Start dataset session</button>
         <span id="ds-phones" class="empty"></span>
@@ -2031,20 +2048,21 @@ function renderKeys(s) {
   if (keyView === 'dataset') {
     const presses = (s.dataset || {}).presses || {};
     const live = (s.session || {}).key_counts || {};
+    const focus = focusStems.length ? new Set(focusStems) : null;  // mini session: only these keys
     let done = 0, nTargets = 0, haveSum = 0, targetSum = 0;
     CLASSES.forEach((c) => {
       const el = chips[c.stem];
-      const target = c.target;
+      const target = focus ? (focus.has(c.stem) ? focusTarget : 0) : c.target;
       const n = (presses[c.stem] || 0) + (live[c.stem] || 0);
       el.classList.remove('done', 'some', 'na');
       el.querySelector('.n').textContent = target ? n : '';
-      if (!target) { el.classList.add('na'); el.title = esc(c.char) + ': same physical key as another character, no separate sample'; return; }
+      if (!target) { el.classList.add('na'); el.title = focus ? esc(c.char) + ': not in this mini session' : esc(c.char) + ': same physical key as another character, no separate sample'; return; }
       nTargets++; targetSum += target; haveSum += Math.min(n, target);
       if (n >= target) { el.classList.add('done'); done++; }
       else if (n > 0) el.classList.add('some');
       el.title = esc(c.stem === 'space' ? 'space' : c.char) + ': ' + n + ' / ' + target + ' key presses';
     });
-    $('keys-done').textContent = done + ' / ' + nTargets + ' keys at target';
+    $('keys-done').textContent = done + ' / ' + nTargets + (focus ? ' mini keys at target' : ' keys at target');
     $('spec-total').textContent = Math.round(100 * haveSum / Math.max(targetSum, 1)) + '% of target';
   } else {
     const wavs = (s.progress || {}).wavs || {};
@@ -2214,7 +2232,32 @@ const PUNCT_STEMS = ['sym_minus', 'sym_equal', 'sym_bracket_open', 'sym_bracket_
   'sym_semicolon', 'sym_single_quote', 'sym_comma', 'sym_dot', 'sym_slash'];
 const RARE_STEMS = 'jqxzkvwy'.split('');
 let sinceSpecial = 0;
+// Focused session: type only a chosen set of keys (for a quick mini dataset).
+let focusChars = [], focusStems = [], focusTarget = 25;
+function parseFocus(text) {
+  const chars = [], stems = [];
+  (text || '').replace(/,/g, ' ').split(/\\s+/).forEach((tok) => {
+    if (!tok) return;
+    const add = (c) => { const k = CLASSES.find((x) => x.char === c); if (k && chars.indexOf(c) < 0) { chars.push(c); stems.push(k.stem); } };
+    const low = tok.toLowerCase();
+    if (low === 'space') add(' ');
+    else { const byStem = CLASSES.find((x) => x.stem === low); if (byStem) add(byStem.char); else for (const ch of tok) { if (CLASSES.find((x) => x.char === ch)) add(ch); } }
+  });
+  return { chars, stems };
+}
+function focusLine() {
+  const letters = focusChars.filter((c) => c !== ' ');
+  if (!letters.length) return focusChars.join(' ') || ' ';
+  const words = [], n = 4 + ((Math.random() * 3) | 0);
+  for (let i = 0; i < n; i++) {
+    let w = ''; const L = 2 + ((Math.random() * 4) | 0);
+    for (let k = 0; k < L; k++) w += letters[(Math.random() * letters.length) | 0];
+    words.push(w);
+  }
+  return words.join(' ');
+}
 function nextPromptLine() {
+  if (focusChars.length) return focusLine();  // mini session: only the chosen keys
   // Mostly natural sentences for flow; every few lines, serve the group that is most behind,
   // so rare letters, digits and punctuation reach their target instead of lagging forever.
   sinceSpecial++;
@@ -2286,10 +2329,14 @@ function reportFocus(focused) { if (sessionActive) sendInput({ type: 'focus', fo
 
 function startSession() {
   if (busy || sessionActive) return;
+  const f = parseFocus($('focus-keys').value);
+  focusChars = f.chars; focusStems = f.stems;
+  focusTarget = Math.max(1, Math.min(1000, Number($('focus-target').value) || 40));
   openInputWs();
   startPings();
   sinceSpecial = 0; newPrompt();
-  post('/api/session/start', { typist: $('typist').value, note: $('note').value });
+  post('/api/session/start', { typist: $('typist').value, note: $('note').value,
+    keys: focusStems, target: focusChars.length ? focusTarget : 0 });
 }
 function stopSession() {
   stopPings();
