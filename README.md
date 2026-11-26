@@ -19,7 +19,8 @@ keyboard-sidechannel/
 │   ├── language_decoder.py  # Dictionary and beam search word decoder
 │   ├── acoustic_shield.py   # Acoustic masking and keystroke jamming defense
 │   ├── mobile_server.py     # Real-time mobile audio streaming server & web app
-│   ├── phone_recorder.py    # Records several phones over Wi-Fi, makes spectrograms after each take
+│   ├── phone_recorder.py    # Records several phones over Wi-Fi; dataset sessions and single-key takes
+│   ├── keystroke_dataset.py # Finds each key press in each phone's audio and labels the spectrograms
 │   ├── app.py               # Streamlit live demonstration and benchmark dashboard
 │   └── generate_mock_data.py# Test dataset generator for offline development
 ├── requirements.txt         # Project dependencies
@@ -147,17 +148,36 @@ The page gives each phone its own name (`phone1`, `phone2`). In the control pane
 
 If the laptop IP changed (for example, on a different Wi-Fi), the bookmark does not work. Open the new `http://<laptop-ip>:8000` address from the terminal and tap **Open the recorder**. You do not install the certificate again.
 
-#### E. Test the full chain (2 minutes)
+#### E. Build the dataset by natural typing (recommended)
+This is the main way to make the training data. **[docs/DATASET.md](docs/DATASET.md)** has
+the full plan: how much to record, and why to use several sessions.
+
+1. Put the phones in their demo positions. Mark each one with tape and do not move it.
+   Keep the names `phone1`, `phone2`, `phone3` in the same positions for the whole demo.
+2. In the control panel, open the **Create dataset** card. Write the typist name. Click
+   **Start dataset session**.
+3. Type the text that the page shows, at your normal speed. Each key press becomes a
+   labeled sample for each phone. Typing mistakes are OK; fix them with Backspace.
+4. Click **Stop session**. The laptop finds each key press in the audio of each phone and
+   makes the spectrograms. It shows, per phone, how many it found. Aim for more than 85%.
+5. If a session is bad (a phone found few presses), click **Delete session** and record it
+   again. Record 4 to 6 sessions of 8 to 12 minutes.
+6. In the key grid, switch to **Dataset**. Green keys reached their target. The page gives
+   you extra drill lines for the rare keys that are still behind.
+
+Check the totals any time with `python src/keystroke_dataset.py --summary`.
+
+#### F. Single-key take (for one key, or a quick check)
 1. Put the phones near the keyboard. Keep them in the same place for all takes.
-2. In the control panel, click the key **a** in the key grid. Keep **Seconds** at 20. Click **Start**.
+2. In the **Record a single key** card, click the key **a** in the key grid. Keep **Seconds** at 20. Click **Start**.
 3. When the phones show **REC**, tap **a** steadily, about 40 times. The take stops after 20 s.
 4. Read the **Last take** box. For each phone, it shows the WAV file and "N spectrograms from M detected sounds". Each tap must give one spectrogram. If N is much lower than the number of taps, tap harder or put the phone closer to the keyboard.
 5. If a take is bad, click **Delete take**. This deletes its WAV files and spectrograms. Then record it again.
-6. Do the same for the other keys. In the key grid, green keys have recordings from all connected phones. The small number on a key is its number of spectrograms.
+6. In the key grid, switch to **Single-key takes**. Green keys have a take from all connected phones.
 
 When the new model is ready, train it with `python src/classifier.py --train`. It reads `data/spectrograms/`.
 
-Git does not keep the recordings (`data/keys-dual/`) or the spectrograms (`data/spectrograms/`). To give them to a teammate, send the two folders, for example as one zip file.
+Git does not keep the recordings (`data/keys-dual/`), the sessions (`data/sessions/`) or the spectrograms (`data/spectrograms/`). To give them to a teammate, send the folders, for example as one zip file.
 
 #### How the connection works
 - Chrome gives the microphone only to a secure (HTTPS) page. Thus the server makes a small certificate authority of its own in `certs/`, and each phone installs it once. Each laptop makes its own. Do not copy or share the `certs/` folder, because it holds the private keys. Git ignores it.

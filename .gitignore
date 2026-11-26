@@ -31,3 +31,6 @@ certs/
 
 # Phone recordings from phone_recorder.py (share them as a zip, not in git)
 data/keys-dual/
+
+# Dataset sessions from phone_recorder.py (share as a zip, not in git)
+data/sessions/
