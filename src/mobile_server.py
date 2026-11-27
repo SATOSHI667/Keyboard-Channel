@@ -1,6 +1,6 @@
-"""Mobile Web Server & Live Acoustic Keystroke Decoder.
-Low-latency transient-triggered audio streaming with acoustic noise filtering
-and hardware sample-rate normalization for iOS/Android/Desktop browsers.
+"""Mobile Web Server & Batch Acoustic Keystroke Decoder.
+Records the full audio clip on the phone and submits the complete WAV once
+for whole-clip denoising, TTA CNN inference, and dictionary phrase decoding.
 """
 
 import sys
@@ -15,7 +15,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import numpy as np
 import soundfile as sf
-import librosa
 import uvicorn
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -23,22 +22,19 @@ from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 from starlette.middleware.cors import CORSMiddleware
 
-from src.signal_processing import (
-    compute_melspectrogram,
-    extract_click_slice,
-    detect_onsets,
-    is_valid_keystroke_click,
-    SAMPLE_RATE,
-    CLASSES
-)
-from src.classifier import KeystrokePredictor
+from src.classifier import KeystrokePredictor, predict_recording
 from src.language_decoder import LanguageDecoder
 from src.acoustic_shield import AcousticShield
 
 # Initialize components
 predictor = KeystrokePredictor()
 decoder = LanguageDecoder()
-shield = AcousticShield()
+shield = AcousticShield(mode="mixed", volume=0.25)
+
+
+def _is_shield_active() -> bool:
+    """Returns True when AcousticShield speaker output is actively running."""
+    return bool(shield.is_on()) if hasattr(shield, "is_on") else bool(getattr(shield, "is_active", False))
 
 # Minimum confidence required for a character to be printed (rejects random noise)
 MIN_CONFIDENCE_THRESHOLD = 0.15
@@ -134,7 +130,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="container">
         <header>
             <h1>📱 Keystroke Eavesdropper</h1>
-            <p class="subtitle">Instant Acoustic Side-Channel Decoder</p>
+            <p class="subtitle">Record &amp; Submit Acoustic Side-Channel Decoder</p>
         </header>
 
         <div class="shield-banner">
@@ -144,8 +140,8 @@ HTML_PAGE = """<!DOCTYPE html>
             <button class="btn-shield" onclick="toggleShield()">Toggle Defense</button>
         </div>
 
-        <button id="toggle-btn" class="btn btn-start" onclick="toggleListening()">
-            🎙️ Place Phone on Desk & Start
+        <button id="toggle-btn" class="btn btn-start" onclick="toggleRecording()">
+            🎙️ Record Audio
         </button>
 
         <div class="card">
@@ -164,44 +160,31 @@ HTML_PAGE = """<!DOCTYPE html>
 
         <div class="card">
             <div class="stream-title">
-                <span>Live Intercepted Keystrokes</span>
+                <span>Submitted Audio Result</span>
                 <span id="latency-tag" style="color: #8b949e;"></span>
             </div>
             <div class="terminal">
                 <div class="stream-title">
-                    <span>Raw Key Stream</span>
+                    <span>Raw Predicted Keys</span>
                     <span id="confidence-tag" style="color: var(--accent);"></span>
                 </div>
                 <div id="raw-keys" class="raw-keys">_</div>
-                <div class="stream-title" style="margin-top: 8px;">Reconstructed Text</div>
-                <div id="decoded-word" class="word-result">[Waiting for typing...]</div>
+                <div class="stream-title" style="margin-top: 8px;">Decoded Text</div>
+                <div id="decoded-word" class="word-result">[Record &amp; submit audio to decode]</div>
             </div>
-            <button class="btn btn-clear" onclick="clearOutput()">Clear Text</button>
+            <button class="btn btn-clear" onclick="clearOutput()">Clear Result</button>
         </div>
     </div>
 
     <script>
-        let isListening = false;
+        let isRecording = false;
+        let isSubmitting = false;
         let audioContext = null;
         let mediaStream = null;
         let processor = null;
         let actualSampleRate = 44100;
-
-        // Burst-aware ring-buffer capture state (eliminates 800ms lag & click slicing)
-        let preRollBuffer = [];
-        let preRollSamplesCount = 0;
-        let isCapturingBurst = false;
-        let captureBuffer = [];
-        let burstStartMs = 0;
-        let lastSpikeMs = 0;
-
-        const PRE_ROLL_MS = 60;
-        const SILENCE_HANG_MS = 130;
-        const MAX_BURST_MS = 550;
-
-        // Upload queue prevents dropped frames on mobile connections
-        const uploadQueue = [];
-        let isUploading = false;
+        let recordedChunks = [];
+        let recordStartMs = 0;
 
         const canvas = document.getElementById('waveform');
         const canvasCtx = canvas.getContext('2d');
@@ -216,9 +199,6 @@ HTML_PAGE = """<!DOCTYPE html>
         const srTag = document.getElementById('sr-tag');
         const latencyTag = document.getElementById('latency-tag');
 
-        let accumulatedKeys = "";
-        let accumulatedText = "";
-
         function getGateThreshold() {
             // Range: ~0.001 (Low) to ~0.010 (Strict)
             return 0.001 * parseInt(noiseGateSlider.value);
@@ -232,9 +212,10 @@ HTML_PAGE = """<!DOCTYPE html>
             else gateValEl.innerText = "Strict";
         }
 
-        async function toggleListening() {
-            if (isListening) stopListening();
-            else await startListening();
+        async function toggleRecording() {
+            if (isSubmitting) return;
+            if (isRecording) await stopAndSubmit();
+            else await startRecording();
         }
 
         async function toggleShield() {
@@ -257,7 +238,7 @@ HTML_PAGE = """<!DOCTYPE html>
             }
         }
 
-        async function startListening() {
+        async function startRecording() {
             try {
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
@@ -276,99 +257,65 @@ HTML_PAGE = """<!DOCTYPE html>
 
                 actualSampleRate = audioContext.sampleRate;
                 srTag.innerText = (actualSampleRate / 1000).toFixed(1) + " kHz";
-
-                const maxPreRollSamples = Math.floor(actualSampleRate * (PRE_ROLL_MS / 1000));
-                preRollBuffer = [];
-                preRollSamplesCount = 0;
-                isCapturingBurst = false;
-                captureBuffer = [];
+                recordedChunks = [];
+                recordStartMs = performance.now();
 
                 const source = audioContext.createMediaStreamSource(mediaStream);
-                // Smaller 1024-sample frames (~21-23ms) eliminate lag
-                processor = audioContext.createScriptProcessor(1024, 1, 1);
-                
+                processor = audioContext.createScriptProcessor(2048, 1, 1);
+
                 processor.onaudioprocess = (e) => {
-                    if (!isListening) return;
+                    if (!isRecording) return;
                     const inputData = e.inputBuffer.getChannelData(0);
                     const frameCopy = new Float32Array(inputData);
+                    recordedChunks.push(frameCopy);
                     drawWaveform(frameCopy);
-
-                    const now = performance.now();
-                    const peak = getPeak(frameCopy);
-                    const gateThreshold = getGateThreshold();
-
-                    if (!isCapturingBurst) {
-                        // Maintain sliding pre-roll buffer
-                        preRollBuffer.push(frameCopy);
-                        preRollSamplesCount += frameCopy.length;
-                        while (preRollSamplesCount > maxPreRollSamples && preRollBuffer.length > 1) {
-                            const dropped = preRollBuffer.shift();
-                            preRollSamplesCount -= dropped.length;
-                        }
-
-                        if (peak >= gateThreshold) {
-                            // Spike detected: start instant burst capture including pre-roll
-                            isCapturingBurst = true;
-                            captureBuffer = [...preRollBuffer];
-                            preRollBuffer = [];
-                            preRollSamplesCount = 0;
-                            burstStartMs = now;
-                            lastSpikeMs = now;
-                            micStatusEl.innerHTML = '<span class="status-dot active"></span>Capturing Click...';
-                        }
-                    } else {
-                        captureBuffer.push(frameCopy);
-                        if (peak >= gateThreshold) {
-                            lastSpikeMs = now;
-                        }
-
-                        const silenceElapsed = now - lastSpikeMs;
-                        const totalElapsed = now - burstStartMs;
-
-                        if (silenceElapsed >= SILENCE_HANG_MS || totalElapsed >= MAX_BURST_MS) {
-                            const totalLen = captureBuffer.reduce((acc, c) => acc + c.length, 0);
-                            const merged = mergeBuffers(captureBuffer, totalLen);
-                            captureBuffer = [];
-                            isCapturingBurst = false;
-                            micStatusEl.innerHTML = '<span class="status-dot"></span>Listening...';
-
-                            enqueueUpload(merged, actualSampleRate, gateThreshold);
-                        }
-                    }
+                    const sec = ((performance.now() - recordStartMs) / 1000).toFixed(1);
+                    micStatusEl.innerHTML = `<span class="status-dot active"></span>Recording (${sec}s)...`;
                 };
 
                 source.connect(processor);
                 processor.connect(audioContext.destination);
 
-                isListening = true;
+                isRecording = true;
                 toggleBtn.classList.add('listening');
-                toggleBtn.innerHTML = "⏹️ Stop Eavesdropping";
-                micStatusEl.innerHTML = '<span class="status-dot"></span>Listening...';
+                toggleBtn.innerHTML = "⏹️ Stop &amp; Submit Audio";
+                micStatusEl.innerHTML = '<span class="status-dot active"></span>Recording (0.0s)...';
             } catch (err) {
                 alert("Microphone Access Error: " + err.message);
             }
         }
 
-        function stopListening() {
-            isListening = false;
-            isCapturingBurst = false;
-            captureBuffer = [];
-            preRollBuffer = [];
+        async function stopAndSubmit() {
+            isRecording = false;
+            isSubmitting = true;
             if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
             if (processor) processor.disconnect();
-            if (audioContext) audioContext.close();
-            toggleBtn.classList.remove('listening');
-            toggleBtn.innerHTML = "🎙️ Place Phone on Desk & Start";
-            micStatusEl.innerHTML = '<span class="status-dot"></span>Idle';
-        }
+            if (audioContext) await audioContext.close();
 
-        function getPeak(arr) {
-            let m = 0;
-            for (let i = 0; i < arr.length; i++) {
-                const a = Math.abs(arr[i]);
-                if (a > m) m = a;
+            toggleBtn.classList.remove('listening');
+            toggleBtn.disabled = true;
+            toggleBtn.innerHTML = "⏳ Processing Audio...";
+            micStatusEl.innerHTML = '<span class="status-dot"></span>Submitting full recording...';
+
+            try {
+                const totalLen = recordedChunks.reduce((acc, c) => acc + c.length, 0);
+                let merged = mergeBuffers(recordedChunks, totalLen);
+                recordedChunks = [];
+
+                // Trim brief tap noise from pressing Record / Stop when clip is > 0.7s
+                if (merged.length > Math.floor(0.7 * actualSampleRate)) {
+                    const headTrim = Math.floor(0.22 * actualSampleRate);
+                    const tailTrim = Math.floor(0.18 * actualSampleRate);
+                    merged = merged.subarray(headTrim, merged.length - tailTrim);
+                }
+
+                await submitFullAudio(merged, actualSampleRate, getGateThreshold());
+            } finally {
+                isSubmitting = false;
+                toggleBtn.disabled = false;
+                toggleBtn.innerHTML = "🎙️ Record Audio";
+                micStatusEl.innerHTML = '<span class="status-dot"></span>Idle';
             }
-            return m;
         }
 
         function mergeBuffers(buffers, totalLen) {
@@ -411,26 +358,10 @@ HTML_PAGE = """<!DOCTYPE html>
             return new Blob([buffer], { type: 'audio/wav' });
         }
 
-        function enqueueUpload(samples, sr, gateThreshold) {
-            uploadQueue.push({ samples, sr, gateThreshold });
-            if (!isUploading) {
-                processUploadQueue();
-            }
-        }
-
-        async function processUploadQueue() {
-            isUploading = true;
-            while (uploadQueue.length > 0) {
-                const job = uploadQueue.shift();
-                await sendAudioChunk(job.samples, job.sr, job.gateThreshold);
-            }
-            isUploading = false;
-        }
-
-        async function sendAudioChunk(samples, sr, gateThreshold) {
+        async function submitFullAudio(samples, sr, gateThreshold) {
             const wavBlob = encodeWAV(samples, sr);
             const formData = new FormData();
-            formData.append("audio_file", wavBlob, "chunk.wav");
+            formData.append("audio_file", wavBlob, "recording.wav");
             formData.append("gate_threshold", gateThreshold.toString());
 
             try {
@@ -438,27 +369,25 @@ HTML_PAGE = """<!DOCTYPE html>
                 const res = await fetch("/api/predict_audio", { method: "POST", body: formData });
                 const data = await res.json();
                 const rtt = Math.round(performance.now() - t0);
-                latencyTag.innerText = `${rtt} ms`;
+                latencyTag.innerText = `${rtt} ms · ${data.detected_clicks || 0} clicks`;
 
                 if (data.detected_keys && data.detected_keys.length > 0) {
-                    for (const k of data.detected_keys) {
-                        accumulatedKeys += (k === "space" ? " " : k);
-                    }
-                    rawKeysEl.innerText = accumulatedKeys;
-
-                    if (data.decoded_text) {
-                        accumulatedText += (accumulatedText && !accumulatedText.endsWith(" ") ? " " : "") + data.decoded_text;
-                        decodedWordEl.innerText = accumulatedText;
-                    }
+                    rawKeysEl.innerText = data.raw_text || data.detected_keys.map(k => k === "space" ? " " : k).join("");
+                    decodedWordEl.innerText = data.decoded_text || rawKeysEl.innerText;
                     if (data.confidences && data.confidences.length > 0) {
-                        const avgConf = Math.round(data.confidences.reduce((a,b)=>a+b, 0) / data.confidences.length * 100);
-                        confTag.innerText = `Conf: ${avgConf}%`;
+                        const avgConf = Math.round(data.confidences.reduce((a, b) => a + b, 0) / data.confidences.length * 100);
+                        confTag.innerText = `Avg Conf: ${avgConf}%`;
                     }
+                } else {
+                    rawKeysEl.innerText = "(no valid keystrokes detected)";
+                    decodedWordEl.innerText = "[Try typing closer to the mic or lowering Noise Gate]";
+                    confTag.innerText = "";
                 }
 
                 updateShieldBadge(data.shield_active);
             } catch (err) {
                 console.error("Inference request failed", err);
+                decodedWordEl.innerText = "[Upload failed — check server connection]";
             }
         }
 
@@ -466,9 +395,9 @@ HTML_PAGE = """<!DOCTYPE html>
             canvasCtx.fillStyle = "#000000";
             canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
             canvasCtx.lineWidth = 2;
-            canvasCtx.strokeStyle = isCapturingBurst ? "#3fb950" : "#58a6ff";
+            canvasCtx.strokeStyle = isRecording ? "#3fb950" : "#58a6ff";
             canvasCtx.beginPath();
-            
+
             const step = Math.max(1, Math.floor(samples.length / 128));
             const sliceWidth = canvas.width / (samples.length / step);
             let x = 0;
@@ -483,10 +412,8 @@ HTML_PAGE = """<!DOCTYPE html>
         }
 
         function clearOutput() {
-            accumulatedKeys = "";
-            accumulatedText = "";
             rawKeysEl.innerText = "_";
-            decodedWordEl.innerText = "[Waiting for typing...]";
+            decodedWordEl.innerText = "[Record & submit audio to decode]";
             confTag.innerText = "";
             latencyTag.innerText = "";
         }
@@ -497,60 +424,33 @@ HTML_PAGE = """<!DOCTYPE html>
 
 
 def _process_audio_sync(audio_bytes: bytes, gate_threshold: float) -> dict:
-    """Synchronous DSP + PyTorch CNN inference run inside threadpool."""
+    """Synchronous full-clip DSP + PyTorch CNN inference run inside threadpool."""
     audio, sr = sf.read(io.BytesIO(audio_bytes))
 
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.astype(np.float32)
 
-    # Normalize mobile hardware sample rates (e.g., 48000 Hz on iOS/Android) to 44100 Hz
-    if sr != SAMPLE_RATE and len(audio) > 0:
-        audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
-        sr = SAMPLE_RATE
-
-    min_peak = max(0.0015, gate_threshold * 0.85)
-    chunk_peak = float(np.max(np.abs(audio))) if len(audio) > 0 else 0.0
-    if chunk_peak < min_peak:
-        return {"detected_keys": [], "confidences": [], "decoded_text": "", "shield_active": shield.is_active}
-
-    # Detect onsets; if burst is very short around a single spike, fall back to peak index
-    onsets = detect_onsets(audio, sr=sr, min_delta=0.05)
-    if not onsets:
-        onsets = [int(np.argmax(np.abs(audio)))]
-
-    detected_keys = []
-    confidences = []
-    probs_list = []
-
-    for onset_sample in onsets:
-        slice_data = extract_click_slice(audio, onset_sample, sr=sr)
-
-        if not is_valid_keystroke_click(slice_data, sr=sr, min_peak=min_peak):
-            continue
-
-        spec = compute_melspectrogram(slice_data, sr=sr)
-        probs = predictor.predict_probs(spec)
-        idx = int(np.argmax(probs))
-        char = CLASSES[idx]
-        conf = float(probs[idx])
-
-        if conf < MIN_CONFIDENCE_THRESHOLD:
-            continue
-
-        detected_keys.append(char)
-        confidences.append(round(conf, 3))
-        probs_list.append(probs)
-
-    decoded_text = ""
-    if detected_keys:
-        decoded_text = decoder.decode_word(probs_list, CLASSES)
+    min_peak = max(0.002, gate_threshold * 0.9)
+    res = predict_recording(
+        audio,
+        int(sr),
+        predictor,
+        decoder=decoder,
+        min_peak=min_peak,
+        min_gap_s=0.10,
+        min_conf=MIN_CONFIDENCE_THRESHOLD,
+        use_tta=True,
+    )
 
     return {
-        "detected_keys": detected_keys,
-        "confidences": confidences,
-        "decoded_text": decoded_text,
-        "shield_active": shield.is_active,
+        "detected_keys": [e["char"] for e in res["events"]],
+        "confidences": [e["conf"] for e in res["events"]],
+        "raw_text": res["raw_text"],
+        "decoded_text": res["decoded_text"],
+        "detected_clicks": res["detected_clicks"],
+        "duration_sec": res["duration_sec"],
+        "shield_active": _is_shield_active(),
     }
 
 
@@ -578,11 +478,13 @@ async def handle_predict_audio(request):
 
 async def handle_shield_toggle(request):
     """Toggles acoustic shield on the laptop."""
-    if shield.is_active:
+    if _is_shield_active():
         shield.stop()
     else:
-        shield.start(mode="pink_noise", volume=0.25)
-    return JSONResponse({"shield_active": shield.is_active})
+        shield.set_mode("mixed")
+        shield.set_volume(0.25)
+        shield.start()
+    return JSONResponse({"shield_active": _is_shield_active()})
 
 
 routes = [
@@ -606,7 +508,7 @@ def start_server(port: int = 8000):
     _warmup_pipeline()
     ip = get_local_ip()
     print("=" * 65)
-    print("🚀  ACOUSTIC KEYSTROKE SERVER (LOW-LATENCY STREAMING)")
+    print("🚀  ACOUSTIC KEYSTROKE SERVER (RECORD & SUBMIT AUDIO)")
     print("=" * 65)
     print(f"📱 Direct local link:")
     print(f"    👉 http://{ip}:{port}")

@@ -72,6 +72,34 @@ def bandpass_filter(audio: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
     return librosa.effects.preemphasis(audio)
 
 
+def denoise_spectral_gate(audio: np.ndarray, sr: int = SAMPLE_RATE, strength: float = 0.85) -> np.ndarray:
+    """Attenuates stationary room/fan hum via spectral floor gating while preserving sharp clicks."""
+    if len(audio) < N_FFT:
+        return audio
+    stft = librosa.stft(audio, n_fft=512, hop_length=128)
+    mag = np.abs(stft)
+    # Estimate background floor per frequency bin using the quietest 20% of frames
+    noise_floor = np.percentile(mag, 20, axis=1, keepdims=True)
+    # Soft spectral gate: keep energy clearly above stationary hum
+    threshold = noise_floor * 1.8
+    gain = np.clip((mag - strength * threshold) / (mag + 1e-8), 0.08, 1.0)
+    cleaned = librosa.istft(stft * gain, hop_length=128, length=len(audio))
+    return cleaned.astype(np.float32)
+
+
+def refine_onset_center(audio: np.ndarray, onset_sample: int, sr: int = SAMPLE_RATE, radius_ms: int = 15) -> int:
+    """Snaps an onset index to the local peak of sharp (>1 kHz) impact energy."""
+    if len(audio) < 32:
+        return onset_sample
+    radius = int((radius_ms / 1000.0) * sr)
+    lo = max(0, onset_sample - radius)
+    hi = min(len(audio), onset_sample + radius)
+    if hi <= lo:
+        return onset_sample
+    hp_win = librosa.effects.preemphasis(audio[lo:hi])
+    return lo + int(np.argmax(np.abs(hp_win)))
+
+
 def is_valid_keystroke_click(
     slice_data: np.ndarray,
     sr: int = SAMPLE_RATE,

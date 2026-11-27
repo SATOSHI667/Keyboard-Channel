@@ -31,8 +31,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # These imports need the sys.path line above.
-from src.classifier import KeystrokePredictor
+from src.classifier import CLASSES, KeystrokePredictor
 from src.keystroke_dataset import SESSIONS_DIR
+from src.language_decoder import LanguageDecoder
 
 SPEC_DIR = PROJECT_ROOT / "data" / "spectrograms"
 GREEN, RED, DIM, BOLD, OFF = "\033[32m", "\033[31m", "\033[90m", "\033[1m", "\033[0m"
@@ -62,6 +63,7 @@ def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | N
         raise ValueError(f"No key presses for {phone} in this session.")
 
     typed, heard, marks = [], [], []
+    heard_probs = []
     hits = total = 0
     for r in rows:
         true_c = " " if r["label"] == "space" else r["label"]
@@ -70,7 +72,10 @@ def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | N
             heard.append("·")                       # not found in the audio
             marks.append(DIM + "?" + OFF)
             continue
-        pred_c, _ = predictor.predict_char(np.load(SPEC_DIR / r["spectrogram"]).astype(np.float32))
+        spec = np.load(SPEC_DIR / r["spectrogram"]).astype(np.float32)
+        probs = predictor.predict_probs(spec)
+        heard_probs.append(probs)
+        pred_c = CLASSES[int(np.argmax(probs))]
         pred_c = " " if pred_c == "space" else pred_c
         heard.append(pred_c)
         if known is not None and r["label"] not in known:
@@ -82,8 +87,11 @@ def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | N
             marks.append(GREEN + "^" + OFF)
         else:
             marks.append(RED + "x" + OFF)
+
+    decoder = LanguageDecoder()
+    repaired = decoder.decode_phrase(heard_probs, CLASSES, known_keys=known) if heard_probs else ""
     return {"phone": phone, "typed": "".join(typed), "heard": "".join(heard),
-            "marks": "".join(marks), "hits": hits, "total": total,
+            "repaired": repaired, "marks": "".join(marks), "hits": hits, "total": total,
             "known": sorted(known) if known else None}
 
 
@@ -104,9 +112,11 @@ def main() -> None:
     if r["known"]:
         print(f"The model knows these keys: {' '.join(show(c) for c in r['known'])}")
     print()
-    print(f"  {BOLD}You typed:{OFF}   {r['typed']}")
-    print(f"  {BOLD}Model heard:{OFF} {r['heard']}")
-    print(f"               {r['marks']}")
+    print(f"  {BOLD}You typed:{OFF}     {r['typed']}")
+    print(f"  {BOLD}Model heard:{OFF}   {r['heard']}")
+    if r.get("repaired"):
+        print(f"  {BOLD}Decoder fixed:{OFF} {GREEN}{r['repaired']}{OFF}")
+    print(f"                 {r['marks']}")
     acc = r["hits"] / max(1, r["total"])
     print(f"\n  Correct: {r['hits']}/{r['total']} key presses = {acc*100:.0f}%"
           f"   ({GREEN}^{OFF} right  {RED}x{OFF} wrong  {DIM}?{OFF} not heard  {DIM}-{OFF} key not in the model)")

@@ -98,13 +98,6 @@ LEVEL_HOLD_S = 0.3            # the control panel meter holds a peak this long
 STALL_S = 1.0                 # no audio for this long: the phone stopped sending
 HELLO_TIMEOUT_S = 10
 PROGRESS_CACHE_S = 1.0
-
-LIVE_TICK_S = 0.2             # how often the live decoder scans the new audio
-LIVE_MIN_GAP_S = 0.07         # two key presses closer than this are treated as one
-LIVE_SETTLE_S = 0.08          # do not decode a click within this time of the buffer edge
-LIVE_KEEP_S = 2.0             # audio kept in the live buffer
-LIVE_GATE = 0.03              # a click slice quieter than this (raw) is ignored (noise)
-LIVE_MAX_EVENTS = 400         # keep at most this many recent decoded keys
 MAX_SESSION_S = 1800          # a dataset session stops itself after 30 minutes
 PRESS_TARGET = 150            # key presses per key for letters and space (README section 6)
 PRESS_TARGET_OTHER = 50       # digits and punctuation
@@ -377,50 +370,26 @@ def parse_hello(hello: object) -> tuple[str, int, dict, str, str]:
     return name, round(rate), settings, str(hello.get("user_agent", ""))[:300], device_id
 
 
-def _live_decode(buf: np.ndarray, base: int, sr: int, last44: int, predictor) -> tuple[list, int]:
-    """Finds new key presses in the live audio buffer and predicts each one.
-
-    Runs in a worker thread. Detection and the spectrogram match the dataset pipeline
-    (resample to 44.1 kHz, same onset and Mel settings), so the model sees the same
-    kind of input it was trained on. Returns (list of (char, confidence), new last
-    decoded sample in 44.1 kHz absolute coordinates).
-    """
-    import librosa
-
-    from src.signal_processing import (
-        SAMPLE_RATE,
-        compute_melspectrogram,
-        detect_onsets,
-        extract_click_slice,
-    )
-    if buf.size < int(0.25 * sr) or float(np.max(np.abs(buf))) < 0.01:
-        return [], last44
-    buf44 = librosa.resample(buf, orig_sr=sr, target_sr=SAMPLE_RATE) if sr != SAMPLE_RATE else buf
-    base44 = int(np.rint(base * SAMPLE_RATE / sr))
-    norm = buf44 / (np.max(np.abs(buf44)) + 1e-9)
-    onsets = detect_onsets(norm, sr=SAMPLE_RATE, min_delta=0.05)
-    gap = int(LIVE_MIN_GAP_S * SAMPLE_RATE)
-    settle = int(LIVE_SETTLE_S * SAMPLE_RATE)
-    tail = int(0.06 * SAMPLE_RATE)
-    results, new_last = [], last44
-    for o in onsets:
-        a44 = base44 + o
-        if a44 <= last44 + gap:
-            continue
-        if o + tail > buf44.size - settle:  # too close to the fresh edge; decode it next tick
-            continue
-        sl = extract_click_slice(buf44, o, sr=SAMPLE_RATE)
-        if float(np.max(np.abs(sl))) < LIVE_GATE:
-            continue
-        probs = predictor.predict_probs(compute_melspectrogram(sl, sr=SAMPLE_RATE))
-        idx = int(np.argmax(probs))
-        results.append((CLASSES[idx], float(probs[idx])))
-        new_last = a44
-    return results, new_last
-
-
 def log(message: str) -> None:
     print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def _text_similarity_pct(actual: str, predicted: str) -> float | None:
+    """Character-level similarity (0-100%) via edit distance, or None when actual is empty."""
+    a, b = actual.lower(), predicted.lower()
+    if not a:
+        return None
+    n, m = len(a), len(b)
+    dp = list(range(m + 1))
+    for i in range(1, n + 1):
+        prev = dp[0]
+        dp[0] = i
+        for j in range(1, m + 1):
+            cur = dp[j]
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+            prev = cur
+    return round((1.0 - dp[m] / max(n, m)) * 100.0, 1)
 
 
 # --------------------------------------------------------------------------
@@ -535,6 +504,7 @@ class Recorder:
         self._progress: dict = {}
         self._progress_at = -math.inf
         self.live: dict | None = None
+        self.last_decode: dict | None = None
         self._live_task: asyncio.Task | None = None
 
     # -- phones -------------------------------------------------------------
@@ -638,10 +608,11 @@ class Recorder:
     def _state_for(self, phone: Phone) -> dict:
         in_take = self._track_of(phone) is not None
         in_session = self.session is not None and phone.name in self.session.segments
+        in_live = self.live is not None and bool(self.live.get("on")) and phone.name == self.live.get("phone")
         return {
             "type": "state",
-            "recording": in_take or in_session,
-            "key": self.take.label if in_take else "dataset" if in_session else None,
+            "recording": in_take or in_session or in_live,
+            "key": self.take.label if in_take else "dataset" if in_session else "decode" if in_live else None,
         }
 
     async def _broadcast_state(self, phones: list[Phone]) -> None:
@@ -939,78 +910,187 @@ class Recorder:
     # -- live decoding ------------------------------------------------------
 
     async def start_live(self, phone_name: str = "") -> None:
-        """Starts the live decoder: predicts each key press on one phone as you type."""
+        """Starts batch audio recording from one phone for full-clip decoding on submit."""
         if self.take is not None or self.session is not None:
             raise ValueError("Stop the recording first.")
         if self.live is not None:
-            raise ValueError("The live decoder is already running.")
+            raise ValueError("An audio recording or decode is already running.")
         if not self.phones:
             raise ValueError("No phone is connected.")
         name = phone_name if phone_name in self.phones else min(self.phones)
         model_path = PROJECT_ROOT / "models" / "best_classifier.pt"
         if not model_path.exists():
             raise ValueError("No trained model yet. Train one first: python src/classifier.py --train")
-        self.live = {"on": True, "phone": name, "loading": True, "predictor": None, "classes": None,
-                     "sr": self.phones[name].sample_rate, "pending": [], "buf": np.zeros(0, dtype=np.float32),
-                     "fed": 0, "last44": -1, "events": [], "seq": 0, "error": None}
-        log(f"Live decoder: loading the model, listening to {name}")
+        self.last_decode = None
+        self.live = {
+            "on": True,
+            "processing": False,
+            "phone": name,
+            "loading": True,
+            "predictor": None,
+            "classes": None,
+            "sr": self.phones[name].sample_rate,
+            "pending": [],
+            "fed": 0,
+            "started_at": time.monotonic(),
+            "error": None,
+        }
+        log(f"Batch decoder: loading the model, recording from {name}")
         await self._broadcast_state(list(self.phones.values()))
-        self._live_task = asyncio.create_task(self._live_loop(self.live))
+        self._live_task = asyncio.create_task(self._live_preload(self.live))
 
-    async def stop_live(self) -> None:
+    async def stop_live(self, clear_result: bool = False) -> None:
+        """Stops an active batch recording without decoding (or clears the last result)."""
         live, self.live = self.live, None
         if live is not None:
             live["on"] = False
+        if clear_result:
+            self.last_decode = None
         if self._live_task is not None and self._live_task is not asyncio.current_task():
             self._live_task.cancel()
         self._live_task = None
         if self.phones:
             await self._broadcast_state(list(self.phones.values()))
-        log("Live decoder: stopped")
+        log("Batch decoder: stopped")
 
-    async def _live_loop(self, live: dict) -> None:
+    async def submit_live(self, typed_text: str = "") -> dict | None:
+        """Stops recording the current clip and processes the full audio with predict_recording."""
+        live = self.live
+        if live is None:
+            return self.last_decode
+        if live.get("processing"):
+            raise ValueError("Already processing the submitted audio.")
+        live["on"] = False
+        live["processing"] = True
+        if self.phones:
+            await self._broadcast_state(list(self.phones.values()))
+        task = self._live_task
+        if task is not None and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        try:
+            if live.get("error"):
+                self.last_decode = {
+                    "phone": live["phone"],
+                    "classes": live.get("classes"),
+                    "typed_text": typed_text,
+                    "raw_text": "",
+                    "decoded_text": "",
+                    "raw_accuracy": None,
+                    "decoded_accuracy": None,
+                    "events": [],
+                    "detected_clicks": 0,
+                    "duration_sec": 0.0,
+                    "error": live["error"],
+                }
+                return self.last_decode
+
+            predictor = live["predictor"]
+            if predictor is None:
+                raise RuntimeError("Model failed to load.")
+            sr = int(live["sr"])
+            chunks = live["pending"]
+            audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+            # Trim brief start/stop button click margins when clip is long enough.
+            if audio.size > int(0.8 * sr):
+                audio = audio[int(0.25 * sr):-int(0.20 * sr)]
+
+            def _run_batch() -> dict:
+                from src.classifier import predict_recording
+                from src.language_decoder import LanguageDecoder
+                return predict_recording(audio, sr, predictor, decoder=LanguageDecoder())
+
+            result = await run_in_threadpool(_run_batch)
+            raw_acc = _text_similarity_pct(typed_text, result["raw_text"])
+            dec_acc = _text_similarity_pct(typed_text, result["decoded_text"])
+            self.last_decode = {
+                "phone": live["phone"],
+                "classes": live.get("classes"),
+                "typed_text": typed_text,
+                "raw_text": result["raw_text"],
+                "decoded_text": result["decoded_text"],
+                "raw_accuracy": raw_acc,
+                "decoded_accuracy": dec_acc,
+                "events": result["events"],
+                "detected_clicks": result["detected_clicks"],
+                "duration_sec": result["duration_sec"],
+                "error": None,
+            }
+            log(
+                f"Batch decoder ({live['phone']}): "
+                f"{result['detected_clicks']} clicks ({result['duration_sec']:.1f}s) -> "
+                f"{result['decoded_text'] or result['raw_text'] or '(none)'}"
+                + (f" | typed={typed_text!r} (raw {raw_acc}%, dec {dec_acc}%)" if typed_text else "")
+            )
+            return self.last_decode
+        except Exception as e:  # noqa: BLE001 - shown in the panel
+            self.last_decode = {
+                "phone": live["phone"],
+                "classes": live.get("classes"),
+                "typed_text": typed_text,
+                "raw_text": "",
+                "decoded_text": "",
+                "raw_accuracy": None,
+                "decoded_accuracy": None,
+                "events": [],
+                "detected_clicks": 0,
+                "duration_sec": 0.0,
+                "error": f"Processing failed: {e}",
+            }
+            log(f"Batch decoder error: {e}")
+            return self.last_decode
+        finally:
+            self.live = None
+            self._live_task = None
+            if self.phones:
+                await self._broadcast_state(list(self.phones.values()))
+
+    async def _live_preload(self, live: dict) -> None:
+        """Loads the classifier in the background while audio recording starts."""
         try:
             from src.classifier import KeystrokePredictor
             predictor = await run_in_threadpool(KeystrokePredictor)
             live["predictor"] = predictor
             live["classes"] = predictor.classes
             live["loading"] = False
-            log(f"Live decoder: model ready ({len(predictor.classes or [])} keys), decoding {live['phone']}")
+            log(f"Batch decoder: model ready ({len(predictor.classes or [])} keys), recording {live['phone']}")
         except Exception as e:  # noqa: BLE001 - shown in the panel
             live["error"] = f"Could not load the model: {e}"
             live["loading"] = False
-            log(f"Live decoder: {live['error']}")
-            return
-        while self.live is live and live["on"]:
-            await asyncio.sleep(LIVE_TICK_S)
-            if live["pending"]:
-                live["buf"] = np.concatenate([live["buf"], *live["pending"]])
-                live["pending"].clear()
-            sr = live["sr"]
-            keep = int(LIVE_KEEP_S * sr)
-            if live["buf"].size > keep:  # drop old audio, keep the base index right
-                live["buf"] = live["buf"][-keep:]
-            base = live["fed"] - live["buf"].size
-            try:
-                results, new_last = await run_in_threadpool(
-                    _live_decode, live["buf"].copy(), base, sr, live["last44"], live["predictor"])
-            except Exception as e:  # noqa: BLE001
-                live["error"] = f"Decoding failed: {e}"
-                continue
-            live["last44"] = new_last
-            for char, conf in results:
-                live["seq"] += 1
-                live["events"].append({"seq": live["seq"], "char": char, "conf": round(float(conf), 2)})
-            if len(live["events"]) > LIVE_MAX_EVENTS:
-                live["events"] = live["events"][-LIVE_MAX_EVENTS:]
+            log(f"Batch decoder: {live['error']}")
 
     def _live_status(self) -> dict | None:
         live = self.live
-        if live is None:
-            return None
-        return {"on": True, "phone": live["phone"], "loading": live["loading"], "error": live["error"],
+        if live is not None:
+            return {
+                "on": bool(live["on"]),
+                "processing": bool(live["processing"]),
+                "phone": live["phone"],
+                "loading": bool(live["loading"]),
+                "error": live["error"],
                 "connected": live["phone"] in self.phones,
-                "classes": live["classes"], "events": live["events"][-LIVE_MAX_EVENTS:], "seq": live["seq"]}
+                "classes": live["classes"],
+                "elapsed": round(time.monotonic() - live["started_at"], 1),
+                "duration_sec": round(live["fed"] / max(1, int(live["sr"])), 1),
+                "result": self.last_decode,
+            }
+        if self.last_decode is not None:
+            res = self.last_decode
+            return {
+                "on": False,
+                "processing": False,
+                "phone": res.get("phone", ""),
+                "loading": False,
+                "error": res.get("error"),
+                "connected": res.get("phone", "") in self.phones,
+                "classes": res.get("classes"),
+                "elapsed": 0.0,
+                "duration_sec": res.get("duration_sec", 0.0),
+                "result": res,
+            }
+        return None
 
     # -- status -------------------------------------------------------------
 
@@ -1229,8 +1309,25 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             return error(str(e))
         return JSONResponse(recorder.status())
 
+    async def api_live_submit(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        typed = str(body.get("typed", "")) if isinstance(body, dict) else ""
+        try:
+            await recorder.submit_live(typed_text=typed)
+        except ValueError as e:
+            return error(str(e))
+        return JSONResponse(recorder.status())
+
     async def api_live_stop(request: Request):
-        await recorder.stop_live()
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        clear = bool(body.get("clear", False)) if isinstance(body, dict) else False
+        await recorder.stop_live(clear_result=clear)
         return JSONResponse(recorder.status())
 
     async def input_socket(ws: WebSocket):
@@ -1297,6 +1394,7 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         Route("/api/session/stop", api_session_stop, methods=["POST"]),
         Route("/api/session/delete", api_session_delete, methods=["POST"]),
         Route("/api/live/start", api_live_start, methods=["POST"]),
+        Route("/api/live/submit", api_live_submit, methods=["POST"]),
         Route("/api/live/stop", api_live_stop, methods=["POST"]),
         WebSocketRoute("/ws/phone", phone_socket),
         WebSocketRoute("/ws/input", input_socket),
@@ -1993,14 +2091,20 @@ body { padding: 24px 16px 40px; }
 .result .detail { color: var(--muted); font-size: 0.85rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .live-out {
   margin-top: 14px; border: 1px solid var(--accent); border-radius: 12px; background: #05070a; min-height: 120px;
-  padding: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.7rem;
+  padding: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.35rem;
   line-height: 1.5; word-break: break-word; white-space: pre-wrap; box-shadow: 0 0 0 3px var(--accent-bg);
 }
 .live-out .lc { color: var(--bright); }
 .live-out .sp { display: inline-block; width: 0.5em; }
-.live-out .cur { background: var(--accent-bg); border-radius: 3px; box-shadow: inset 0 -3px 0 var(--accent); }
 .live-out .waiting { color: var(--muted); font-size: 1rem; }
+.live-decoded-label { font-family: inherit; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
+.live-acc { color: var(--accent); font-weight: 600; font-size: 0.72rem; }
+.live-actual-text { color: var(--accent); font-size: 1.35rem; font-weight: 600; margin-bottom: 12px; }
+.live-decoded-text { color: var(--success); font-size: 1.55rem; font-weight: 700; margin-bottom: 12px; }
+.live-raw-text { color: var(--bright); font-size: 1.15rem; }
+.live-confs { margin-top: 8px; font-size: 0.78rem; color: var(--muted); }
 .live-model { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
+.btn.ok { background: var(--success); color: #05070a; border-color: transparent; }
 </style>
 </head>
 <body>
@@ -2063,26 +2167,27 @@ body { padding: 24px 16px 40px; }
   </section>
 
   <section id="live-card" class="card" hidden>
-    <h2>Live decode <span id="live-model" class="live-model"></span></h2>
+    <h2>Record &amp; decode audio <span id="live-model" class="live-model"></span></h2>
     <div id="live-idle">
-      <p class="ds-intro">Type on the keyboard. The model listens to <b id="live-phone-name">the phone</b> and shows what
-        it hears, live. It reads only the keys it was trained on.</p>
+      <p class="ds-intro">Click <b>Record audio</b>, type your keys on the keyboard while <b id="live-phone-name">the phone</b> records, then click <b>Stop &amp; submit audio</b> to process the full clip with the model.</p>
       <div class="ds-start">
-        <button id="live-start" class="btn danger" type="button">Start live decode</button>
+        <button id="live-start" class="btn danger" type="button">Record audio</button>
         <span id="live-hint" class="empty"></span>
       </div>
       <p id="live-error" class="error"></p>
     </div>
     <div id="live-run" hidden>
-      <div class="take rec">
-        <div class="line"><span class="big">Listening to <span id="live-on-phone" class="mono"></span></span><span class="pill rec">LIVE</span></div>
+      <div id="live-banner" class="take rec">
+        <div class="line"><span id="live-status-text" class="big">Recording from <span id="live-on-phone" class="mono"></span></span><span id="live-pill" class="pill rec">REC</span></div>
       </div>
       <div id="live-out" class="live-out"></div>
       <div class="ds-foot">
-        <span class="hint">Type with the keys the model knows. Each key appears as the model hears it.</span>
-        <span style="display:flex; gap:8px">
-          <button id="live-clear" class="btn small" type="button">Clear</button>
-          <button id="live-stop" class="btn" type="button">Stop</button>
+        <span id="live-foot-hint" class="hint">Type the keys the model knows, then submit the recording.</span>
+        <span style="display:flex; gap:8px; flex-wrap:wrap">
+          <button id="live-again" class="btn danger" type="button" hidden>Record again</button>
+          <button id="live-submit" class="btn ok" type="button" hidden>Stop &amp; submit audio</button>
+          <button id="live-clear" class="btn small" type="button" hidden>Clear</button>
+          <button id="live-stop" class="btn" type="button">Cancel</button>
         </span>
       </div>
     </div>
@@ -2141,7 +2246,7 @@ const CLASSES = __CLASSES__;
 const LINKS = __LINKS__;
 const $ = (id) => document.getElementById(id);
 const keyInput = $('key'), secondsInput = $('seconds'), startBtn = $('start'), stopBtn = $('stop');
-let state = null, recording = false, busy = false, failures = 0, sessionActive = false, liveActive = false;
+let state = null, recording = false, busy = false, failures = 0, sessionActive = false, liveActive = false, liveBusy = false, liveTyped = '';
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2610,21 +2715,20 @@ function renderSessionReport(s) {
   box.innerHTML = head + '<div class="' + (last.deleted ? 'deleted' : '') + '">' + body + '</div>';
 }
 
-// ---- live decode ------------------------------------------------------
-let liveClearSeq = 0;
-function liveCharHtml(ev, isLast) {
+// ---- batch record & decode ---------------------------------------------
+function liveCharHtml(ev) {
   const op = (0.45 + 0.55 * (ev.conf || 0)).toFixed(2);
-  const cur = isLast ? ' cur' : '';
-  if (ev.char === 'space') return '<span class="sp' + cur + '"> </span>';
-  return '<span class="lc' + cur + '" style="opacity:' + op + '">' + esc(ev.char) + '</span>';
+  if (ev.char === 'space') return '<span class="sp"> </span>';
+  return '<span class="lc" style="opacity:' + op + '">' + esc(ev.char) + '</span>';
 }
 function renderLive(s) {
   const lv = s.live;
   $('live-card').hidden = !(s.has_model || lv);
+  const canStart = !busy && s.phones.length && !s.take && !s.session && s.has_model;
   if (!lv) {
     $('live-idle').hidden = false;
     $('live-run').hidden = true;
-    $('live-start').disabled = busy || !s.phones.length || !!s.take || !!s.session || !s.has_model;
+    $('live-start').disabled = !canStart;
     $('live-phone-name').textContent = s.phones.length ? s.phones[0].name : 'the phone';
     $('live-hint').textContent = !s.has_model ? 'Train a model first (python src/classifier.py --train).'
       : s.phones.length ? '' : 'Connect the phone first.';
@@ -2633,32 +2737,126 @@ function renderLive(s) {
   }
   $('live-idle').hidden = true;
   $('live-run').hidden = false;
-  $('live-on-phone').textContent = lv.phone + (lv.connected ? '' : ' (disconnected)');
   $('live-model').textContent = lv.classes ? 'knows: ' + lv.classes.map((c) => c === 'space' ? 'space' : c).join(' ') : '';
+  const banner = $('live-banner');
+  const pill = $('live-pill');
+  const statusEl = $('live-status-text');
   const out = $('live-out');
-  if (lv.error) { out.innerHTML = '<span class="waiting" style="color:var(--danger)">' + esc(lv.error) + '</span>'; return; }
-  if (lv.loading) { out.innerHTML = '<span class="waiting">Loading the model...</span>'; return; }
-  const evs = (lv.events || []).filter((e) => e.seq > liveClearSeq);
-  out.innerHTML = evs.length ? evs.map((e, i) => liveCharHtml(e, i === evs.length - 1)).join('')
-    : '<span class="waiting">Start typing on the keyboard...</span>';
-  out.scrollTop = out.scrollHeight;
+  const btnAgain = $('live-again');
+  const btnSubmit = $('live-submit');
+  const btnClear = $('live-clear');
+  const btnStop = $('live-stop');
+  const footHint = $('live-foot-hint');
+
+  if (lv.on) {
+    banner.className = 'take rec';
+    pill.className = 'pill rec';
+    pill.textContent = 'REC';
+    statusEl.innerHTML = 'Recording <span class="mono">' + esc(lv.phone) + '</span>' +
+      (lv.connected ? '' : ' (disconnected)') + ' &middot; ' + (lv.duration_sec || 0).toFixed(1) + 's';
+    btnAgain.hidden = true;
+    btnSubmit.hidden = false;
+    btnSubmit.disabled = busy;
+    btnClear.hidden = true;
+    btnStop.hidden = false;
+    btnStop.disabled = busy;
+    footHint.textContent = lv.loading ? 'Loading model in background... Keep typing.' : 'Model ready. Click Stop & submit audio when finished.';
+    if (lv.error) {
+      out.innerHTML = '<span class="waiting" style="color:var(--danger)">' + esc(lv.error) + '</span>';
+    } else {
+      const typedPreview = liveTyped
+        ? '<div class="live-decoded-label" style="margin-top:12px">Actually Typed (this keyboard)</div><div class="live-actual-text">' + esc(liveTyped) + '</div>'
+        : '<div class="live-confs" style="margin-top:8px">Type on this laptop keyboard so it records what you really typed too.</div>';
+      out.innerHTML = '<span class="waiting">Recording full audio clip (' + (lv.duration_sec || 0).toFixed(1) + 's)... Click Stop &amp; submit audio when finished.</span>' + typedPreview;
+    }
+    return;
+  }
+
+  if (lv.processing) {
+    banner.className = 'take';
+    pill.className = 'pill';
+    pill.textContent = 'DECODING';
+    statusEl.innerHTML = 'Processing audio from <span class="mono">' + esc(lv.phone) + '</span>...';
+    btnAgain.hidden = true;
+    btnSubmit.hidden = false;
+    btnSubmit.disabled = true;
+    btnClear.hidden = true;
+    btnStop.hidden = true;
+    footHint.textContent = 'Running denoising, click alignment, CNN + TTA, and language decoder...';
+    out.innerHTML = '<span class="waiting">Processing submitted audio with model...</span>' +
+      (liveTyped ? '<div class="live-decoded-label" style="margin-top:12px">Actually Typed</div><div class="live-actual-text">' + esc(liveTyped) + '</div>' : '');
+    return;
+  }
+
+  const res = lv.result || {};
+  banner.className = 'take';
+  pill.className = 'pill';
+  pill.textContent = res.error ? 'ERROR' : 'DONE';
+  statusEl.innerHTML = 'Decoded <span class="mono">' + esc(lv.phone || res.phone || '') + '</span> &middot; ' +
+    Number(res.duration_sec || 0).toFixed(1) + 's &middot; ' + (res.detected_clicks || 0) + ' clicks';
+  btnAgain.hidden = false;
+  btnAgain.disabled = !canStart;
+  btnSubmit.hidden = true;
+  btnClear.hidden = false;
+  btnClear.disabled = busy;
+  btnStop.hidden = true;
+  footHint.textContent = 'Full recording processed once without time-series slicing.';
+
+  if (res.error) {
+    out.innerHTML = '<span class="waiting" style="color:var(--danger)">' + esc(res.error) + '</span>';
+    return;
+  }
+  const evs = res.events || [];
+  const typedHtml = res.typed_text
+    ? '<div class="live-decoded-label">Actually Typed <span>' + res.typed_text.length + ' chars</span></div><div class="live-actual-text">' + esc(res.typed_text) + '</div>'
+    : '<div class="live-decoded-label">Actually Typed</div><div class="live-confs" style="margin:0 0 12px 0">(not captured from keyboard — focus this page while typing to compare)</div>';
+  if (!evs.length) {
+    out.innerHTML = typedHtml + '<span class="waiting">No valid keystroke clicks detected in this recording.</span>';
+    return;
+  }
+  const rawHtml = evs.map(liveCharHtml).join('');
+  const decoded = res.decoded_text || res.raw_text || '';
+  const decAcc = res.decoded_accuracy != null ? '<span class="live-acc">' + res.decoded_accuracy + '% match</span>' : '';
+  const rawAcc = res.raw_accuracy != null ? '<span class="live-acc">' + res.raw_accuracy + '% match</span>' : '';
+  const confLine = evs.map((e) => (e.char === 'space' ? '[sp]' : esc(e.char)) + ' ' + Math.round((e.conf || 0) * 100) + '%').join(' · ');
+  out.innerHTML =
+    typedHtml +
+    '<div class="live-decoded-label"><span>Decoded Text</span>' + decAcc + '</div>' +
+    '<div class="live-decoded-text">' + esc(decoded) + '</div>' +
+    '<div class="live-decoded-label"><span>Raw Model Keys</span>' + rawAcc + '</div>' +
+    '<div class="live-raw-text">' + rawHtml + '</div>' +
+    '<div class="live-confs">' + confLine + '</div>';
 }
-function startLive() { if (busy) return; post('/api/live/start', { phone: (state && state.phones[0] && state.phones[0].name) || '' }); }
-function stopLive() { post('/api/live/stop'); }
+function startLive() {
+  if (busy) return;
+  liveTyped = '';
+  if (document.activeElement) document.activeElement.blur();
+  post('/api/live/start', { phone: (state && state.phones[0] && state.phones[0].name) || '' });
+}
+function submitLive() {
+  if (busy) return;
+  if (document.activeElement) document.activeElement.blur();
+  post('/api/live/submit', { typed: liveTyped });
+}
+function stopLive() { liveTyped = ''; post('/api/live/stop'); }
+function clearLive() { liveTyped = ''; post('/api/live/stop', { clear: true }); }
 $('live-start').addEventListener('click', startLive);
+$('live-again').addEventListener('click', startLive);
+$('live-submit').addEventListener('click', submitLive);
 $('live-stop').addEventListener('click', stopLive);
-$('live-clear').addEventListener('click', () => { if (state && state.live) { liveClearSeq = state.live.seq; renderLive(state); } });
+$('live-clear').addEventListener('click', clearLive);
 
 function render(s) {
   state = s;
   recording = !!s.take;
   sessionActive = !!s.session;
-  liveActive = !!(s.live && s.live.on && !s.live.loading);
-  const blocked = recording || sessionActive || liveActive || s.saving || !!s.processing;
+  liveActive = !!(s.live && s.live.on);
+  liveBusy = !!(s.live && (s.live.on || s.live.processing));
+  const blocked = recording || sessionActive || liveBusy || s.saving || !!s.processing;
   startBtn.disabled = busy || blocked || !s.phones.length;
   stopBtn.disabled = busy || !recording;
-  keyInput.disabled = recording || sessionActive || liveActive;
-  secondsInput.disabled = recording || sessionActive || liveActive;
+  keyInput.disabled = recording || sessionActive || liveBusy;
+  secondsInput.disabled = recording || sessionActive || liveBusy;
   renderPhones(s);
   renderTake(s);
   renderLast(s);
@@ -2701,6 +2899,16 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { if (!busy) stopLive(); return; }
     if (e.metaKey || e.ctrlKey || e.altKey) return;  // let shortcuts work
     e.preventDefault();  // the keys are for the phone to hear, not to type into the page
+    if (!e.repeat) {
+      if (e.key === 'Backspace') {
+        liveTyped = liveTyped.slice(0, -1);
+      } else if (e.code === 'Space' || e.key === ' ') {
+        liveTyped += ' ';
+      } else if (e.key.length === 1) {
+        liveTyped += e.key.toLowerCase();
+      }
+      if (state) renderLive(state);
+    }
     return;
   }
   if (sessionActive) { onSessionKeyDown(e); return; }

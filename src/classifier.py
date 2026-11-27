@@ -66,29 +66,48 @@ class KeystrokeCNN(nn.Module):
         return x
 
 
+def _time_stretch_spec(spec: np.ndarray, rate: float) -> np.ndarray:
+    """Stretches/compresses a (64, 32) spectrogram along time axis and pads/crops to 32."""
+    n_mels, n_frames = spec.shape
+    new_frames = max(4, int(round(n_frames * rate)))
+    t = torch.from_numpy(spec).unsqueeze(0).unsqueeze(0)  # (1, 1, 64, 32)
+    stretched = F.interpolate(t, size=(n_mels, new_frames), mode="bilinear", align_corners=False)[0, 0].numpy()
+    if new_frames < n_frames:
+        out = np.zeros((n_mels, n_frames), dtype=np.float32)
+        out[:, :new_frames] = stretched
+        return out
+    return stretched[:, :n_frames].astype(np.float32)
+
+
 def _augment(spec: np.ndarray) -> np.ndarray:
-    """Light SpecAugment-style augmentation for one 64x32 spectrogram (train only)."""
+    """Audio-inspired SpecAugment + time-stretch + gain jitter (train only)."""
     spec = spec.copy()
 
-    # Small additive noise
-    spec = spec + np.random.normal(0, 0.02, spec.shape).astype(np.float32)
+    # 1. Time stretch (simulates faster/slower/harder/softer taps)
+    if np.random.rand() < 0.65:
+        rate = float(np.random.uniform(0.82, 1.22))
+        spec = _time_stretch_spec(spec, rate)
 
-    # Random time shift (roll a few frames)
-    shift = np.random.randint(-2, 3)
+    # 2. Brightness & contrast jitter (bridges different room/mic distances)
+    gain = float(np.random.uniform(0.88, 1.12))
+    bias = float(np.random.uniform(-0.03, 0.03))
+    spec = spec * gain + bias + np.random.normal(0, 0.025, spec.shape).astype(np.float32)
+
+    # 3. Random time shift (roll a few frames)
+    shift = np.random.randint(-3, 4)
     if shift != 0:
         spec = np.roll(spec, shift, axis=1)
 
-    # Frequency mask: zero out a small band
-    if np.random.rand() < 0.5:
-        f = np.random.randint(0, 8)
-        f0 = np.random.randint(0, max(1, spec.shape[0] - f))
-        spec[f0:f0 + f, :] = 0.0
-
-    # Time mask: zero out a few frames
-    if np.random.rand() < 0.5:
-        t = np.random.randint(0, 4)
-        t0 = np.random.randint(0, max(1, spec.shape[1] - t))
-        spec[:, t0:t0 + t] = 0.0
+    # 4. Stacked SpecAugment (2 freq masks + 2 time masks)
+    for _ in range(2):
+        if np.random.rand() < 0.45:
+            f = np.random.randint(1, 7)
+            f0 = np.random.randint(0, max(1, spec.shape[0] - f))
+            spec[f0:f0 + f, :] = 0.0
+        if np.random.rand() < 0.45:
+            t = np.random.randint(1, 5)
+            t0 = np.random.randint(0, max(1, spec.shape[1] - t))
+            spec[:, t0:t0 + t] = 0.0
 
     return np.clip(spec, 0.0, 1.0).astype(np.float32)
 
@@ -225,8 +244,9 @@ def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_p
     val_loader = DataLoader(KeystrokeDataset(val_samples, augment=False), batch_size=batch_size, shuffle=False)
 
     model = KeystrokeCNN(NUM_CLASSES).to(device)
-    criterion = nn.CrossEntropyLoss(weight=weight_tensor)
+    criterion = nn.CrossEntropyLoss(weight=weight_tensor, label_smoothing=0.06)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
 
     best_val_acc = 0.0
     best_epoch = 0
@@ -247,6 +267,7 @@ def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_p
             correct += (outputs.argmax(dim=-1) == labels).sum().item()
             total += labels.size(0)
         train_acc = correct / max(1, total)
+        scheduler.step()
 
         model.eval()
         v_correct, v_total = 0, 0
@@ -354,6 +375,119 @@ class KeystrokePredictor:
         probs = self.predict_probs(mel_spectrogram)
         idx = int(np.argmax(probs))
         return CLASSES[idx], float(probs[idx])
+
+
+def predict_recording(
+    audio: np.ndarray,
+    sr: int,
+    predictor: "KeystrokePredictor",
+    decoder=None,
+    min_peak: float = 0.004,
+    min_gap_s: float = 0.10,
+    min_conf: float = 0.12,
+    use_tta: bool = True,
+) -> dict:
+    """Processes one complete submitted recording instead of small time-series chunks.
+
+    Benefits over real-time chunk streaming:
+      - Computes stable background noise floor and global normalization over full clip
+      - Avoids boundary click slicing and settle-edge delays
+      - Applies 3-shift Test-Time Augmentation (TTA) per click
+      - Repairs whole words together via LanguageDecoder.decode_phrase
+    """
+    import librosa
+    try:
+        from src.signal_processing import (
+            SAMPLE_RATE,
+            compute_melspectrogram,
+            denoise_spectral_gate,
+            detect_onsets,
+            extract_click_slice,
+            is_valid_keystroke_click,
+            refine_onset_center,
+        )
+        from src.language_decoder import LanguageDecoder
+    except ModuleNotFoundError:
+        from signal_processing import (
+            SAMPLE_RATE,
+            compute_melspectrogram,
+            denoise_spectral_gate,
+            detect_onsets,
+            extract_click_slice,
+            is_valid_keystroke_click,
+            refine_onset_center,
+        )
+        from language_decoder import LanguageDecoder
+
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != SAMPLE_RATE and audio.size > 0:
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=SAMPLE_RATE)
+        sr = SAMPLE_RATE
+
+    duration_sec = round(float(audio.size) / float(sr), 2) if audio.size else 0.0
+    chunk_peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
+    if audio.size < int(0.08 * sr) or chunk_peak < min_peak:
+        return {
+            "raw_text": "",
+            "decoded_text": "",
+            "events": [],
+            "detected_clicks": 0,
+            "duration_sec": duration_sec,
+        }
+
+    cleaned = denoise_spectral_gate(audio, sr=sr)
+    norm = cleaned / (float(np.max(np.abs(cleaned))) + 1e-9)
+    onsets = detect_onsets(norm, sr=sr, min_delta=0.055)
+    if not onsets:
+        onsets = [int(np.argmax(np.abs(cleaned)))]
+
+    min_gap_samples = int(min_gap_s * sr)
+    last_peak = -min_gap_samples - 1
+    events = []
+    probs_list = []
+
+    for o in onsets:
+        o_peak = refine_onset_center(cleaned, o, sr=sr)
+        if o_peak - last_peak < min_gap_samples:
+            continue
+
+        sl = extract_click_slice(cleaned, o_peak, sr=sr)
+        if not is_valid_keystroke_click(sl, sr=sr, min_peak=min_peak):
+            continue
+
+        spec = compute_melspectrogram(sl, sr=sr)
+        if use_tta:
+            p0 = predictor.predict_probs(spec)
+            p_left = predictor.predict_probs(np.roll(spec, -1, axis=1))
+            p_right = predictor.predict_probs(np.roll(spec, 1, axis=1))
+            probs = 0.60 * p0 + 0.20 * p_left + 0.20 * p_right
+        else:
+            probs = predictor.predict_probs(spec)
+
+        idx = int(np.argmax(probs))
+        conf = float(probs[idx])
+        if conf < min_conf:
+            continue
+
+        last_peak = o_peak
+        char = CLASSES[idx]
+        events.append({"char": char, "conf": round(conf, 3)})
+        probs_list.append(probs)
+
+    raw_text = "".join(" " if e["char"] == "space" else e["char"] for e in events)
+    dec = decoder or LanguageDecoder()
+    known = set(predictor.classes) if predictor.classes else None
+    decoded_text = dec.decode_phrase(probs_list, CLASSES, known_keys=known) if probs_list else ""
+
+    return {
+        "raw_text": raw_text,
+        "decoded_text": decoded_text,
+        "events": events,
+        "detected_clicks": len(events),
+        "duration_sec": duration_sec,
+    }
 
 
 if __name__ == "__main__":
