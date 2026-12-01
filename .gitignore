@@ -26,11 +26,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# TLS certificates and keys for phone_recorder.py (private, never commit)
+# Optional local TLS certificates (private, never commit)
 certs/
 
-# Phone recordings from phone_recorder.py (share them as a zip, not in git)
+# Single-key recordings from laptop_recorder.py (share as a zip, not in git)
 data/keys-dual/
 
-# Dataset sessions from phone_recorder.py (share as a zip, not in git)
+# Dataset sessions from laptop_recorder.py (share as a zip, not in git)
 data/sessions/

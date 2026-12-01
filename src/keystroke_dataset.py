@@ -1,21 +1,21 @@
-"""Labeled keystroke dataset from natural typing (dataset sessions of phone_recorder.py).
+"""Labeled keystroke dataset from natural typing (dataset sessions of laptop_recorder.py).
 
-In a dataset session, phone_recorder.py records the raw audio of each phone and
-every key press on the laptop keyboard. This module finds each key press in the
-audio of each phone and saves one spectrogram for each key press and phone:
+In a dataset session, laptop_recorder.py records raw audio from the laptop
+microphone alongside every key press on the laptop keyboard.
+This module finds each key press in the audio and saves one spectrogram per press:
 
-    data/sessions/<session>/session.json          phones, typist, results
+    data/sessions/<session>/session.json          audio source, typist, results
     data/sessions/<session>/input.jsonl           key presses from the control page (raw)
-    data/sessions/<session>/<phone>.wav           raw audio (<phone>-2.wav after a reconnect)
-    data/sessions/<session>/<phone>.chunks.csv    arrival time of each audio chunk
+    data/sessions/<session>/<source>.wav          raw audio (<source>-2.wav after reconnect)
+    data/sessions/<session>/<source>.chunks.csv   arrival time of each audio chunk
     data/sessions/<session>/keys.csv              each key press: physical key, label, time
-    data/sessions/<session>/events.csv            each key press in each phone file
-    data/spectrograms/<key>/<phone>-<session>__<press>.npy
+    data/sessions/<session>/events.csv            each key press in each audio file
+    data/spectrograms/<key>/<source>-<session>__<press>.npy
 
 The label is the physical key (KeyboardEvent.code), so Shift+1 is labeled '1':
 '!' and '1' are the same key and make the same sound. The same press number in
-the file names of different phones is the same key press. load_multiview() puts
-the views of one press together for a multi-phone model.
+the file names of different audio channels is the same key press. load_multiview() puts
+the views of one press together for a multi-input model.
 
 Run the alignment again on a saved session (for example after a change here):
     python src/keystroke_dataset.py data/sessions/<session>
@@ -258,7 +258,8 @@ def _delete_spectrograms(spec_root: Path, prefixes: list[str]) -> None:
 def delete_session(session_dir: Path, spec_root: Path = SPEC_DIR) -> int:
     """Deletes a session folder and its spectrograms. Returns the number of deleted files."""
     meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
-    prefixes = [f"{p}-{meta['id']}" for p in meta.get("phones", [])]
+    sources = meta.get("sources") or meta.get("phones") or []
+    prefixes = [f"{p}-{meta['id']}" for p in sources]
     count = 0
     for c in CLASSES:
         folder = spec_root / get_safe_class_name(c)
@@ -283,17 +284,17 @@ def delete_session(session_dir: Path, spec_root: Path = SPEC_DIR) -> int:
 
 def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
                   progress: Callable[[str], None] | None = None) -> dict:
-    """Finds each key press in each phone file, saves the spectrograms and the reports.
+    """Finds each key press in each audio file, saves the spectrograms and the reports.
 
     1. Browser clock -> server clock: lower envelope of (send time, arrival time) of
        the messages from the control page.
-    2. Server clock -> sample of a phone file: lower envelope of (last sample, arrival
-       time) of the audio chunks. This also corrects the clock drift of the phone.
-    3. The constant delay of the phone (mic buffers, network) is the most frequent
+    2. Server clock -> sample of an audio file: lower envelope of (last sample, arrival
+       time) of the audio chunks. This also corrects hardware clock drift.
+    3. The constant delay of the audio stream (buffers) is the most frequent
        distance from the predicted sample to a click (histogram over all key presses).
     4. Each key press snaps to the strongest click attack near the prediction, first
        +-25 ms, then +-8 ms after a correction with the rolling median of the error.
-    5. The slice starts where detect_onsets (the live decoder) puts the onset.
+    5. The slice starts where detect_onsets puts the onset.
     """
     import librosa
 
@@ -301,6 +302,7 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
     session_dir = Path(session_dir)
     meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
     sid = meta["id"]
+    sources = meta.get("sources") or meta.get("phones") or []
     presses, sent, recv = read_input(session_dir)
     browser = fit_lower_envelope(sent, recv, 1.0, 5.0)
     for p in presses:
@@ -322,17 +324,17 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
         key_counts[stem] = key_counts.get(stem, 0) + 1
     times = np.array([p["t_s"] for p in labeled])
 
-    _delete_spectrograms(spec_root, [f"{name}-{sid}" for name in meta.get("phones", [])])
+    _delete_spectrograms(spec_root, [f"{name}-{sid}" for name in sources])
     rows: list[dict] = []
     results: dict[str, dict] = {}
-    for name in meta.get("phones", []):
-        segs = [s for s in meta.get("segments", []) if s["phone"] == name]
+    for name in sources:
+        segs = [s for s in meta.get("segments", []) if (s.get("source") or s.get("phone")) == name]
         res = {"presses": len(labeled), "found": 0, "spectrograms": 0, "latency_ms": None,
                "spread_ms": None, "drift_ppm": None, "valid_clicks": 0, "warnings": []}
         results[name] = res
         status = {p["press"]: "no_audio" for p in labeled}
         if not segs:
-            res["warnings"].append("No audio from this phone.")
+            res["warnings"].append("No audio from this source.")
         for seg in segs:
             say(f"{name}: reading {seg['file']}")
             audio, sr = sf.read(str(session_dir / seg["file"]), dtype="float32")
@@ -342,7 +344,7 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
             if audio.size == 0 or ends.size < 2:
                 continue
             clock = fit_lower_envelope(ends, arrivals, 1.0 / sr, 2.0 * sr)
-            res["drift_ppm"] = round((1.0 / (clock.slope * sr) - 1.0) * 1e6, 1)  # + : phone clock fast
+            res["drift_ppm"] = round((1.0 / (clock.slope * sr) - 1.0) * 1e6, 1)  # + : clock fast
             in_seg = (times >= arrivals[0] - 1.0) & (times <= arrivals[-1])
             idx = np.flatnonzero(in_seg)
             if idx.size == 0:
@@ -389,7 +391,7 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
             say(f"{name}: making spectrograms")
             for k, i in enumerate(idx):
                 p = labeled[i]
-                row = {"press": p["press"], "phone": name, "file": seg["file"], "label": p["label"],
+                row = {"press": p["press"], "source": name, "file": seg["file"], "label": p["label"],
                        "t_s": round(float(times[i]), 4), "rise_db": round(float(rise[k]), 1),
                        "onset_sample": "", "onset_s": "", "valid_click": "", "spectrogram": ""}
                 if found[k]:
@@ -413,7 +415,7 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
             if support < 0.5:
                 res["warnings"].append(
                     f"{seg['file']}: the delay is not clear (only {support:.0%} of the key presses agree). "
-                    "Type harder, or put the phone closer to the keyboard.")
+                    "Type harder, or position the laptop microphone closer to the keyboard.")
 
         if labeled:
             share = res["found"] / len(labeled)
@@ -423,11 +425,11 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
         res["status_counts"] = {s: list(status.values()).count(s) for s in sorted(set(status.values()))}
 
     with (session_dir / "events.csv").open("w", newline="", encoding="utf-8") as f:
-        fields = ["press", "phone", "file", "label", "t_s", "rise_db", "onset_sample", "onset_s",
+        fields = ["press", "source", "file", "label", "t_s", "rise_db", "onset_sample", "onset_s",
                   "valid_click", "spectrogram"]
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
-        for row in sorted(rows, key=lambda r: (r["press"], r["phone"])):
+        for row in sorted(rows, key=lambda r: (r["press"], r["source"])):
             w.writerow(row)
 
     meta["presses"] = len(presses)
@@ -439,11 +441,11 @@ def align_session(session_dir: Path, spec_root: Path = SPEC_DIR,
     return meta
 
 
-def load_multiview(session_dirs: list[Path], phones: tuple[str, ...] = ("phone1", "phone2", "phone3"),
+def load_multiview(session_dirs: list[Path], sources: tuple[str, ...] = ("laptop",),
                    spec_root: Path = SPEC_DIR) -> dict:
-    """All views of each key press, for a model that uses several phones at once.
+    """All audio views of each key press, for a model that uses multiple channels at once.
 
-    Returns X (N, phones, 64, 32), y (N,) index in CLASSES, mask (N, phones) True where
+    Returns X (N, channels, 64, 32), y (N,) index in CLASSES, mask (N, channels) True where
     the view exists, groups (N,) session id (split train/test by session, not at random).
     """
     xs, ys, masks, groups = [], [], [], []
@@ -455,13 +457,15 @@ def load_multiview(session_dirs: list[Path], phones: tuple[str, ...] = ("phone1"
         with (d / "events.csv").open(encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 if row["spectrogram"]:
-                    by_press.setdefault(int(row["press"]), {})[row["phone"]] = row["spectrogram"]
+                    src_name = row.get("source") or row.get("phone")
+                    if src_name:
+                        by_press.setdefault(int(row["press"]), {})[src_name] = row["spectrogram"]
                     labels[int(row["press"])] = row["label"]
         for press in sorted(by_press):
-            views = np.zeros((len(phones), 64, 32), dtype=np.float32)
-            mask = np.zeros(len(phones), dtype=bool)
-            for k, ph in enumerate(phones):
-                rel = by_press[press].get(ph)
+            views = np.zeros((len(sources), 64, 32), dtype=np.float32)
+            mask = np.zeros(len(sources), dtype=bool)
+            for k, src_name in enumerate(sources):
+                rel = by_press[press].get(src_name)
                 if rel:
                     views[k] = np.load(spec_root / rel)
                     mask[k] = True
@@ -470,10 +474,10 @@ def load_multiview(session_dirs: list[Path], phones: tuple[str, ...] = ("phone1"
             masks.append(mask)
             groups.append(sid)
     if not xs:
-        return {"X": np.zeros((0, len(phones), 64, 32), np.float32), "y": np.zeros(0, np.int64),
-                "mask": np.zeros((0, len(phones)), bool), "groups": np.array([]), "phones": list(phones)}
+        return {"X": np.zeros((0, len(sources), 64, 32), np.float32), "y": np.zeros(0, np.int64),
+                "mask": np.zeros((0, len(sources)), bool), "groups": np.array([]), "sources": list(sources)}
     return {"X": np.stack(xs), "y": np.array(ys), "mask": np.stack(masks), "groups": np.array(groups),
-            "phones": list(phones)}
+            "sources": list(sources)}
 
 
 def list_sessions(root: Path = SESSIONS_DIR) -> list[Path]:

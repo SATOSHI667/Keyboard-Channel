@@ -1,12 +1,11 @@
-"""Offline attack test: decode a phone recording with the trained model.
+"""Offline attack test: decode a recorded WAV/M4A file with the trained model.
 
-Record a short clip on the phone while typing some of the keys you trained
-(for example q w e r t), save it, drop it on the laptop, then run:
+Record a short clip on your laptop while typing some of the keys you trained
+(for example a s d f g h), save it, then run:
 
     python src/test_predict.py data/test.m4a
 
 It finds each click, predicts the key, and prints the decoded sequence.
-No network, no tunnel. This is the safe way to demo the attack.
 """
 
 import sys
@@ -21,11 +20,11 @@ import numpy as np
 try:
     from src.signal_processing import detect_onsets, extract_click_slice, compute_melspectrogram, is_valid_keystroke_click
     from src.classifier import KeystrokePredictor
-    from src.extract_phone import _load_audio
+    from src.extract_clicks import _load_audio
 except ModuleNotFoundError:
     from signal_processing import detect_onsets, extract_click_slice, compute_melspectrogram, is_valid_keystroke_click
     from classifier import KeystrokePredictor
-    from extract_phone import _load_audio
+    from extract_clicks import _load_audio
 
 MIN_CONF = 0.0  # show everything; raise to 0.3 to hide low-confidence guesses
 

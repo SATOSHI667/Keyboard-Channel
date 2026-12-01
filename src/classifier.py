@@ -8,7 +8,7 @@ Improved trainer for small, imbalanced datasets:
   - light spectrogram augmentation (SpecAugment-style) to multiply data
   - early stopping on best validation accuracy
   - per-class validation report
-Keeps KeystrokeCNN and KeystrokePredictor compatible with mobile_server.py.
+Keeps KeystrokeCNN and KeystrokePredictor compatible with web_decoder.py and laptop_recorder.py.
 """
 
 import sys
@@ -131,13 +131,13 @@ class KeystrokeDataset(Dataset):
         return tensor, torch.tensor(label, dtype=torch.long)
 
 
-def _collect_samples(data_dir: Path, phone: str = None, session: str = None, only: set = None):
+def _collect_samples(data_dir: Path, source: str = None, session: str = None, only: set = None):
     """Returns {class_idx: [filepaths]} for classes with any samples.
 
     Optional filters pick a subset of the saved spectrograms:
-      phone   -> only files from this phone      (name starts with '<phone>-')
-      session -> only files from this session     (name contains '-<session>__')
-      only    -> only these classes               (set of characters, e.g. {'a','s','d'})
+      source  -> only files from this mic/source (name starts with '<source>-')
+      session -> only files from this session    (name contains '-<session>__')
+      only    -> only these classes              (set of characters, e.g. {'a','s','d'})
     """
     per_class = {}
     for char in CLASSES:
@@ -146,8 +146,8 @@ def _collect_samples(data_dir: Path, phone: str = None, session: str = None, onl
         folder = data_dir / get_safe_class_name(char)
         if folder.exists():
             files = sorted(folder.glob("*.npy"))
-            if phone:
-                files = [f for f in files if f.name.startswith(f"{phone}-")]
+            if source:
+                files = [f for f in files if f.name.startswith(f"{source}-")]
             if session:
                 files = [f for f in files if f"-{session}__" in f.name]
             if files:
@@ -198,20 +198,20 @@ def _stratified_split(per_class: dict, val_frac: float = 0.2, seed: int = 42):
 
 
 def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_path: str = None,
-                phone: str = None, session: str = None, only: set = None):
+                source: str = None, session: str = None, only: set = None):
     """Trains the KeystrokeCNN with stratified split, class weights, and augmentation.
 
-    phone/session/only limit the training data (see _collect_samples), for a focused
-    test such as a one-phone, 10-key mini dataset.
+    source/session/only limit the training data (see _collect_samples), for a focused
+    test such as a single laptop mic, 10-key mini dataset.
     """
     save_path = Path(save_path or (PROJECT_ROOT / "models" / "best_classifier.pt"))
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     data_dir = PROJECT_ROOT / "data" / "spectrograms"
-    per_class = _collect_samples(data_dir, phone=phone, session=session, only=only)
+    per_class = _collect_samples(data_dir, source=source, session=session, only=only)
     total_raw = sum(len(v) for v in per_class.values())
-    if phone or session or only:
-        print(f"Filter: phone={phone or 'any'}, session={session or 'any'}, "
+    if source or session or only:
+        print(f"Filter: source={source or 'any'}, session={session or 'any'}, "
               f"keys={''.join(sorted(only)) if only else 'any'}")
 
     train_samples, val_samples, kept = _stratified_split(per_class)
@@ -286,7 +286,7 @@ def train_model(epochs: int = 60, batch_size: int = 16, lr: float = 1e-4, save_p
             best_epoch = epoch
             since_best = 0
             torch.save({"state_dict": model.state_dict(), "classes": kept_chars,
-                        "num_classes": NUM_CLASSES, "phone": phone, "session": session}, str(save_path))
+                        "num_classes": NUM_CLASSES, "source": source, "session": session}, str(save_path))
         else:
             since_best += 1
             if since_best >= patience:
@@ -495,14 +495,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--train", action="store_true", help="Train the CNN model")
     parser.add_argument("--epochs", type=int, default=60, help="Max training epochs")
-    parser.add_argument("--phone", default=None, help="Train only on this phone's samples (e.g. phone2)")
+    parser.add_argument("--source", default=None, help="Train only on this source's samples (e.g. laptop)")
     parser.add_argument("--session", default=None, help="Train only on this session's samples (e.g. s20261126-131332)")
     parser.add_argument("--only", default=None, help="Train only on these keys (e.g. 'a s d f g h j k l space')")
     args = parser.parse_args()
 
     if args.train:
         only = parse_key_set(args.only) if args.only else None
-        train_model(epochs=args.epochs, phone=args.phone, session=args.session, only=only)
+        train_model(epochs=args.epochs, source=args.source, session=args.session, only=only)
     else:
         print(f"KeystrokePredictor ready. {NUM_CLASSES} classes.")
         print("Train with: python src/classifier.py --train")

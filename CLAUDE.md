@@ -1,14 +1,14 @@
 # Project: Acoustic Keystroke Side-Channel (Attack & Defense)
 
 ASCS course hackathon, Team Portocale (5 members). Challenge: "The keyboard is
-leaking. Decode typing from a phone microphone, then stop it."
+leaking. Decode typing from acoustic emissions, then stop it."
 
 Read ARCHITECTURE.md for the full technical spec before changing anything.
 
 ## What it does
 
 Two halves:
-1. Attack: a phone mic records keyboard clicks, the system detects each click,
+1. Attack: a laptop mic records keyboard clicks, the system detects each click,
    turns it into a 64x32 Mel-spectrogram, a 2D CNN classifies which key it was,
    and a language decoder stitches characters into words.
 2. Defense (acoustic shield): plays masking sound so the attack stops working.
@@ -30,40 +30,40 @@ raw audio (44.1 kHz)
 - src/language_decoder.py   (Member 2) only greedy decode so far. Beam search TODO.
 - src/acoustic_shield.py    (Member 3) plays shaped noise + fake click bursts via sounddevice.OutputStream (modes pink/clicks/mixed). Works; effect on the attack not measured yet.
 - src/app.py                (Member 3) Streamlit dashboard. Accuracy numbers are hardcoded, not real.
-- src/mobile_server.py      phone web app (Starlette) that records and decodes live. DONE.
-- src/phone_recorder.py     raw audio from several phones over Wi-Fi (HTTPS page + WebSocket, own local CA in certs/). Two modes: dataset sessions (natural typing, every laptop key press labeled and found in each phone's audio -> data/sessions/ + data/spectrograms/<key>/<phone>-<session>__NNN.npy) and single-key takes (-> data/keys-dual/<phone>/<key>.wav). Steps in README section 6, dataset plan in docs/DATASET.md.
-- src/keystroke_dataset.py  aligns laptop key presses to each phone's audio (clock fit + click search), labels by physical key, writes spectrograms + reports; load_multiview() for a multi-phone model.
+- src/web_decoder.py        web app (Starlette) that records full clips and decodes them with CNN + language decoder.
+- src/laptop_recorder.py    raw audio directly from the laptop microphone via sounddevice. Modes: dataset sessions (natural typing, every laptop key press labeled and aligned -> data/sessions/ + data/spectrograms/<key>/laptop-<session>__NNN.npy), single-key takes (-> data/keys-dual/laptop/<key>.wav), and full-clip batch decode with Actual Typed comparison. Dataset plan in docs/DATASET.md.
+- src/keystroke_dataset.py  aligns laptop key presses to recorded audio (clock fit + click search), labels by physical key, writes spectrograms + reports.
+- src/extract_clicks.py     slices single-key WAV/M4A files into spectrograms.
 - src/generate_mock_data.py synthetic spectrograms for offline dev. DONE.
 
 ## Stack
 
-librosa, soundfile, numpy (audio) | PyTorch (CNN) | Starlette + Uvicorn (mobile
-server) | sounddevice (defense playback) | Streamlit + HTML5 Canvas (UI).
+librosa, soundfile, numpy (audio) | PyTorch (CNN) | Starlette + Uvicorn (web
+server) | sounddevice (laptop mic & defense playback) | Streamlit + HTML5 Canvas (UI).
 
 ## Current state
 
-Code runs but NO trained model exists yet (models/best_classifier.pt is missing).
-Nothing predicts for real until someone records keystrokes and trains.
+Code runs cleanly on laptop microphone input and saves models/best_classifier.pt after training.
 
 ## How to run
 
 1. pip install -r requirements.txt
-2. python src/data_collector.py          # record real keystrokes, auto-builds spectrograms
+2. python src/laptop_recorder.py          # record dataset sessions & decode on laptop mic
 3. python src/classifier.py --train       # train the CNN, saves models/best_classifier.pt
-4. python src/mobile_server.py            # live phone decoder at http://<laptop-ip>:8000
+4. python src/web_decoder.py              # standalone browser batch decoder at http://localhost:8000
 
 ## Priorities (most useful work left)
 
 1. DONE: acoustic_shield.py plays pink noise / click jamming through
    sounddevice.OutputStream.
-2. Wire the shield toggle in app.py and mobile_server.py to really start/stop sound.
-3. Replace the hardcoded accuracy numbers in app.py with a real benchmark
+2. Wire the shield toggle in app.py and web_decoder.py cleanly with real benchmarks.
+3. Replace hardcoded benchmark numbers in app.py with real measured values
    (shield off vs shield on).
-4. Upgrade language_decoder.py from greedy to beam search over the vocabulary.
+4. Expand language_decoder.py vocabulary & multi-key beam search.
 
 ## Constraints
 
 - Keep the 68-class set and the (1, 64, 32) spectrogram shape. Signal processing,
-  classifier, and mobile server all depend on them. Do not change them without
+  classifier, and web decoder all depend on them. Do not change them without
   updating all three.
 - Windows + PowerShell environment.

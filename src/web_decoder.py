@@ -1,6 +1,6 @@
-"""Mobile Web Server & Batch Acoustic Keystroke Decoder.
-Records the full audio clip on the phone and submits the complete WAV once
-for whole-clip denoising, TTA CNN inference, and dictionary phrase decoding.
+"""Web Server & Batch Acoustic Keystroke Decoder.
+Records the full audio clip from the browser microphone and submits the complete
+WAV once for whole-clip denoising, TTA CNN inference, and dictionary decoding.
 """
 
 import sys
@@ -67,7 +67,7 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
-# --- HTML / JS Mobile Frontend with Burst-Aware Transient Capture ---
+# --- HTML / JS Web Frontend with Record & Submit Audio ---
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -129,7 +129,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
     <div class="container">
         <header>
-            <h1>📱 Keystroke Eavesdropper</h1>
+            <h1>💻 Keystroke Eavesdropper</h1>
             <p class="subtitle">Record &amp; Submit Acoustic Side-Channel Decoder</p>
         </header>
 
@@ -455,12 +455,12 @@ def _process_audio_sync(audio_bytes: bytes, gate_threshold: float) -> dict:
 
 
 async def handle_home(request):
-    """Serves the mobile web page."""
+    """Serves the web decoder page."""
     return HTMLResponse(HTML_PAGE)
 
 
 async def handle_predict_audio(request):
-    """Receives phone audio burst and dispatches DSP + CNN inference to threadpool."""
+    """Receives recorded WAV audio and dispatches DSP + CNN inference to threadpool."""
     form = await request.form()
     audio_field = form.get("audio_file")
     if not audio_field:
@@ -506,18 +506,13 @@ app.add_middleware(
 def start_server(port: int = 8000):
     print("🔥 Warming up DSP & PyTorch inference pipeline...")
     _warmup_pipeline()
-    ip = get_local_ip()
     print("=" * 65)
-    print("🚀  ACOUSTIC KEYSTROKE SERVER (RECORD & SUBMIT AUDIO)")
+    print("🚀  ACOUSTIC KEYSTROKE WEB DECODER (RECORD & SUBMIT AUDIO)")
     print("=" * 65)
-    print(f"📱 Direct local link:")
-    print(f"    👉 http://{ip}:{port}")
-    print(f"💻 Laptop test link:")
+    print(f"💻 Open in browser:")
     print(f"    👉 http://localhost:{port}")
-    print(f"🌐 For mobile HTTPS mic access, run in another terminal:")
-    print(f"    👉 npx localtunnel --port {port}")
     print("=" * 65)
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 
 if __name__ == "__main__":

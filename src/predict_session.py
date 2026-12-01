@@ -1,6 +1,6 @@
 """Real-life test: run the trained model on a recorded session and score it.
 
-Record a fresh session with one phone (the same phone you trained on), then:
+Record a fresh session on your laptop, then:
 
     python src/predict_session.py data/sessions/<session>
 
@@ -10,7 +10,7 @@ recording, this measures how the model does on real, unseen audio. Use a session
 model was NOT trained on.
 
 Options:
-    --phone phone2     score only this phone's samples
+    --source laptop    score only this source's samples
     --model <path>     use another checkpoint
 """
 
@@ -34,7 +34,7 @@ from src.classifier import IDX_TO_CLASS, KeystrokePredictor
 SPEC_DIR = PROJECT_ROOT / "data" / "spectrograms"
 
 
-def evaluate(session_dir: Path, model_path: str | None = None, phone: str | None = None) -> dict:
+def evaluate(session_dir: Path, model_path: str | None = None, source: str | None = None) -> dict:
     events = session_dir / "events.csv"
     if not events.exists():
         raise FileNotFoundError(f"No events.csv in {session_dir}. Record and stop the session first.")
@@ -45,10 +45,11 @@ def evaluate(session_dir: Path, model_path: str | None = None, phone: str | None
     rows = []
     with events.open(encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            if row["spectrogram"] and (not phone or row["phone"] == phone):
+            row_src = row.get("source") or row.get("phone")
+            if row["spectrogram"] and (not source or row_src == source):
                 rows.append(row)
     if not rows:
-        raise ValueError("No saved spectrograms in this session" + (f" for {phone}." if phone else "."))
+        raise ValueError("No saved spectrograms in this session" + (f" for {source}." if source else "."))
 
     total = correct = skipped = 0
     per_key = defaultdict(lambda: [0, 0])     # label -> [correct, total]
@@ -82,11 +83,11 @@ def evaluate(session_dir: Path, model_path: str | None = None, phone: str | None
 def main() -> None:
     ap = argparse.ArgumentParser(description="Test the trained model on a recorded session.")
     ap.add_argument("session", type=Path, help="Session folder, e.g. data/sessions/s20261126-131332")
-    ap.add_argument("--phone", default=None, help="Score only this phone (e.g. phone2)")
+    ap.add_argument("--source", default=None, help="Score only this source (e.g. laptop)")
     ap.add_argument("--model", default=None, help="Checkpoint path (default models/best_classifier.pt)")
     args = ap.parse_args()
 
-    r = evaluate(args.session, model_path=args.model, phone=args.phone)
+    r = evaluate(args.session, model_path=args.model, source=args.source)
     if r["trained_keys"]:
         print(f"Model trained on {len(r['trained_keys'])} keys: {''.join(r['trained_keys'])}")
     acc = r["correct"] / max(1, r["total"])

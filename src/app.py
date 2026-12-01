@@ -19,7 +19,7 @@ st.markdown("Live demonstration for the Hackathon ASCSS Challenge: Keystroke Aud
 col_attack, col_defense = st.columns(2)
 
 with col_attack:
-    st.header("🎯 Attack Monitor (Phone Mic)")
+    st.header("🎯 Attack Monitor (Laptop Mic)")
     st.info("Listens for keyboard clicks, extracts Mel-spectrograms, and predicts typed characters.")
     
     st.subheader("Live Audio Waveform & Onset Detection")
@@ -52,6 +52,6 @@ with col_defense:
         st.metric(label="Word Recognition Rate", value="94.1%" if not shield_toggle else "4.5%", delta="-89.6%" if shield_toggle else None)
 
 st.sidebar.title("Configuration")
-st.sidebar.write("Device: Laptop Internal Mic / Secondary Phone")
+st.sidebar.write("Device: Laptop Internal Microphone")
 st.sidebar.write("Sampling Rate: 44,100 Hz")
 st.sidebar.write("Model: KeystrokeCNN (64x32 Mel-Spectrogram)")

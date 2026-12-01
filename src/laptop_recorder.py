@@ -1,42 +1,25 @@
-"""Multi-phone raw audio recorder for the keystroke dataset.
+"""Laptop microphone audio recorder and dataset session builder.
 
-Each phone opens a page that this laptop serves. The page captures the mic with
-all browser processing off (no echo cancellation, no noise suppression, no
-automatic gain) and streams every sample to the laptop over a WebSocket. A
-control panel on the laptop starts and stops all phones at the same time. After
-each take, the laptop saves one WAV file per phone and makes the spectrograms:
+Captures raw uncompressed microphone audio directly from the laptop via
+``sounddevice`` alongside exact physical key-press timestamps on the local
+control panel (``http://localhost:8000/control``). After each dataset session,
+``src/keystroke_dataset.py`` aligns key presses with audio clicks and exports
+``64 x 32`` Mel-spectrograms for ``src/classifier.py``:
 
-    data/keys-dual/<phone>/<key>.wav                       (a-2.wav, ... if it exists)
-    data/spectrograms/<key>/<phone>-<file>__000.npy, ...   (64 x 32, for classifier.py)
+    data/sessions/<session>/laptop.wav                     (24-bit raw PCM)
+    data/sessions/<session>/laptop.chunks.csv              (chunk timing)
+    data/sessions/<session>/input.jsonl                    (key-press log)
+    data/spectrograms/<key>/laptop-<session>__<press>.npy  (64 x 32 spectrograms)
 
-1. Start the server on the laptop:
-       python src/phone_recorder.py
-
-2. Connect each phone (README section 6 has all steps).
-   Wi-Fi (Android or iPhone): open http://<laptop-ip>:8000 on the phone. The page
-       shows a one-time setup: install the laptop's certificate, then open
-       https://<laptop-ip>:8443. Browsers give the mic only on HTTPS.
-   Android with a USB cable: adb reverse tcp:8000 tcp:8000, then open
-       http://localhost:8000 on the phone.
-
-3. Open the control panel on the laptop:  http://localhost:8000/control
-   Dataset session (natural typing): click Start dataset session and type the text
-   that the page shows. Each key press is labeled with its physical key and found in
-   the audio of each phone (src/keystroke_dataset.py).
-   Single-key take: type the key, click Start, then tap the key about 40 times.
-
-The server makes its own certificates in certs/ (a local certificate authority,
-made once, and a server certificate for the current IP, renewed when necessary).
-The files of the phones start within about 50 ms of each other. They are not
-sample-aligned. If you need exact alignment, cross-correlate the clicks.
+Usage:
+    python src/laptop_recorder.py
+    python src/laptop_recorder.py --mic 1        # pick a specific input device
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import datetime
-import ipaddress
 import json
 import math
 import os
@@ -56,7 +39,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -65,7 +48,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # These imports need the path above.
-from src.extract_phone import extract_file
+from src.extract_clicks import extract_file
 from src.keystroke_dataset import (
     CODE_TO_CLASS,
     SESSIONS_DIR,
@@ -78,41 +61,25 @@ from src.signal_processing import CLASSES, get_safe_class_name
 
 DEFAULT_OUT = PROJECT_ROOT / "data" / "keys-dual"
 DEFAULT_SPEC = PROJECT_ROOT / "data" / "spectrograms"
-CERT_DIR = PROJECT_ROOT / "certs"
 HTTP_PORT = 8000
-HTTPS_PORT = 8443
-CA_DAYS = 730                 # local certificate authority (installed on the phones once)
-SERVER_CERT_DAYS = 396        # server certificate, made again automatically (397 days with the
-                              # 1-day back-date: below the 398-day limit of some platforms)
-RENEW_DAYS = 30               # make a certificate again when it expires within this time
-CA_FILE_NAME = "keyboard-channel-ca.crt"
 
-CHUNK_SAMPLES = 2048          # samples in one WebSocket message from a phone (~43 ms)
+CHUNK_SAMPLES = 2048          # samples per PortAudio callback (~46 ms at 44.1 kHz)
 LEAD_IN_S = 0.5               # audio before this is not kept (sound of the Start click / Enter key)
 MANUAL_STOP_TRIM_S = 0.3      # cut from the end on a manual Stop (sound of the Stop click)
 MAX_TAKE_S = 600              # a take stops itself after 10 minutes
 MIN_COVERAGE = 0.95           # less audio than this part of the take gives a warning
-SILENCE_PEAK = 0.01           # same limit as extract_phone.py
+SILENCE_PEAK = 0.01           # same limit as extract_clicks.py
 CLIP_PEAK = 0.999
 LEVEL_HOLD_S = 0.3            # the control panel meter holds a peak this long
-STALL_S = 1.0                 # no audio for this long: the phone stopped sending
-HELLO_TIMEOUT_S = 10
+STALL_S = 1.0                 # no audio for this long: microphone stream stalled
 PROGRESS_CACHE_S = 1.0
 MAX_SESSION_S = 1800          # a dataset session stops itself after 30 minutes
-PRESS_TARGET = 150            # key presses per key for letters and space (README section 6)
+PRESS_TARGET = 150            # key presses per key for letters and space (docs/DATASET.md)
 PRESS_TARGET_OTHER = 50       # digits and punctuation
 DATASET_CACHE_S = 2.0
 
-CLOSE_REPLACED = 4001         # another page connected with the same phone name
-CLOSE_REJECTED = 4002         # bad hello message
-
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 TAG_RE = re.compile(r"^[a-z0-9_]{1,24}$")
 SAFE_STEMS = {get_safe_class_name(c): c for c in CLASSES}
-SETTING_KEYS = (
-    "echoCancellation", "noiseSuppression", "autoGainControl", "voiceIsolation",
-    "sampleRate", "sampleSize", "channelCount",
-)
 
 
 # --------------------------------------------------------------------------
@@ -124,7 +91,7 @@ def parse_key(raw: str) -> tuple[str, str]:
 
     Accepts a character ('a', '.', ' '), a safe name ('space', 'sym_dot') and an
     optional tag after a hyphen ('e-shield' -> e-shield.wav, class 'e').
-    extract_phone.py reads the class from the part before the first hyphen.
+    extract_clicks.py reads the class from the part before the first hyphen.
     """
     if raw == " ":
         raw = "space"
@@ -156,7 +123,7 @@ def parse_key(raw: str) -> tuple[str, str]:
 
 
 def key_of_file(path: Path) -> str | None:
-    """Safe class name of a recording, with the same rule as extract_phone.py."""
+    """Safe class name of a recording, with the same rule as extract_clicks.py."""
     stem = path.stem.strip().lower()
     if stem in CLASSES:
         return get_safe_class_name(stem)
@@ -183,157 +150,15 @@ def display_path(path: Path) -> str:
         return str(path)
 
 
-def get_local_ip() -> str:
-    """The laptop's address on the local network. No packet is sent."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-
-
 def port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        # Same option as the uvicorn server socket (asyncio sets it only on POSIX). On
-        # Windows, SO_REUSEADDR lets a bind succeed on a port that another program uses.
         if os.name == "posix":
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            s.bind(("0.0.0.0", port))
+            s.bind(("127.0.0.1", port))
         except OSError:
             return True
     return False
-
-
-def local_ips() -> list[str]:
-    """IPv4 addresses of this laptop that phones can use (main address first)."""
-    ips = []
-    main = get_local_ip()
-    if main != "127.0.0.1":
-        ips.append(main)
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip not in ips and not ip.startswith("127."):
-                ips.append(ip)
-    except OSError:
-        pass
-    return ips
-
-
-def _write_private(path: Path, data: bytes) -> None:
-    """Writes a private key file that only the current user can read."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-
-
-@dataclass
-class Certs:
-    server_cert: Path
-    server_key: Path
-    ca_cert: Path
-    ca_der: bytes             # what phones download from /ca
-    new_ca: bool              # True: phones must install the certificate (again)
-
-
-def ensure_certs(cert_dir: Path, ips: list[str]) -> Certs | None:
-    """Makes a local certificate authority (once) and a server certificate for the IPs.
-
-    Phones install only the certificate authority. When the laptop IP changes, the
-    server certificate is made again from the same authority, so the phones do not
-    have to install anything again. Returns None if 'cryptography' is not installed.
-    """
-    try:
-        from cryptography import x509
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-    except ImportError:
-        return None
-
-    cert_dir.mkdir(parents=True, exist_ok=True)
-    ca_cert_p, ca_key_p = cert_dir / "ca.pem", cert_dir / "ca-key.pem"
-    srv_cert_p, srv_key_p = cert_dir / "server.pem", cert_dir / "server-key.pem"
-    now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 - datetime.UTC needs Python 3.11
-    renew_before = now + datetime.timedelta(days=RENEW_DAYS)
-    pem = serialization.Encoding.PEM
-    no_password = serialization.NoEncryption()
-
-    ca_cert = ca_key = None
-    try:
-        ca_cert = x509.load_pem_x509_certificate(ca_cert_p.read_bytes())
-        ca_key = serialization.load_pem_private_key(ca_key_p.read_bytes(), password=None)
-        if ca_cert.not_valid_after_utc < renew_before:
-            ca_cert = None
-    except (OSError, ValueError):
-        ca_cert = None
-
-    new_ca = ca_cert is None
-    if new_ca:
-        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        name = x509.Name([
-            x509.NameAttribute(NameOID.COMMON_NAME, "Keyboard Channel local CA"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Keyboard Channel"),
-        ])
-        ca_cert = (
-            x509.CertificateBuilder()
-            .subject_name(name).issuer_name(name).public_key(ca_key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=CA_DAYS))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-            .add_extension(x509.KeyUsage(
-                digital_signature=False, content_commitment=False, key_encipherment=False,
-                data_encipherment=False, key_agreement=False, key_cert_sign=True, crl_sign=True,
-                encipher_only=False, decipher_only=False), critical=True)
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
-            .sign(ca_key, hashes.SHA256())
-        )
-        _write_private(ca_key_p, ca_key.private_bytes(pem, serialization.PrivateFormat.PKCS8, no_password))
-        ca_cert_p.write_bytes(ca_cert.public_bytes(pem))
-
-    wanted_ips = {ipaddress.ip_address(ip) for ip in ["127.0.0.1", *ips]}
-    srv_ok = False
-    if not new_ca:
-        try:
-            srv = x509.load_pem_x509_certificate(srv_cert_p.read_bytes())
-            serialization.load_pem_private_key(srv_key_p.read_bytes(), password=None)
-            srv.verify_directly_issued_by(ca_cert)
-            san = srv.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-            srv_ok = (srv.not_valid_after_utc >= renew_before
-                      and wanted_ips <= set(san.get_values_for_type(x509.IPAddress)))
-        except (OSError, ValueError, TypeError, InvalidSignature, x509.ExtensionNotFound):
-            srv_ok = False  # missing, damaged, from another authority: make it again
-
-    if not srv_ok:
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        main = ips[0] if ips else "localhost"
-        srv = (
-            x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, main)]))
-            .issuer_name(ca_cert.subject).public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=SERVER_CERT_DAYS))
-            .add_extension(x509.SubjectAlternativeName(
-                [x509.DNSName("localhost")] + [x509.IPAddress(ip) for ip in sorted(wanted_ips)]), critical=False)
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(x509.KeyUsage(
-                digital_signature=True, content_commitment=False, key_encipherment=True,
-                data_encipherment=False, key_agreement=False, key_cert_sign=False, crl_sign=False,
-                encipher_only=False, decipher_only=False), critical=True)
-            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
-            .sign(ca_key, hashes.SHA256())
-        )
-        _write_private(srv_key_p, key.private_bytes(pem, serialization.PrivateFormat.PKCS8, no_password))
-        srv_cert_p.write_bytes(srv.public_bytes(pem))
-
-    return Certs(srv_cert_p, srv_key_p, ca_cert_p, ca_cert.public_bytes(serialization.Encoding.DER), new_ca)
 
 
 def warm_up_spectrograms() -> None:
@@ -350,24 +175,6 @@ def warm_up_spectrograms() -> None:
             extract_file(wav, Path(tmp) / "spec")
     except Exception as e:  # noqa: BLE001 - only a warm-up; a real take shows the error
         log(f"Spectrogram warm-up failed: {e}")
-
-
-def parse_hello(hello: object) -> tuple[str, int, dict, str, str]:
-    if not isinstance(hello, dict) or hello.get("type") != "hello":
-        raise ValueError("Expected a hello message.")
-    name = str(hello.get("name", "")).strip().lower()
-    if not NAME_RE.match(name):
-        raise ValueError("Bad phone name. Use 1-32 characters: a-z, 0-9, - and _.")
-    rate = hello.get("sample_rate")
-    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 8000 <= rate <= 192000:
-        raise ValueError("Unexpected sample rate.")
-    raw = hello.get("settings")
-    settings = {}
-    if isinstance(raw, dict):
-        settings = {k: v for k, v in raw.items()
-                    if k in SETTING_KEYS and isinstance(v, (bool, int, float, str))}
-    device_id = str(hello.get("device_id", ""))[:64]
-    return name, round(rate), settings, str(hello.get("user_agent", ""))[:300], device_id
 
 
 def log(message: str) -> None:
@@ -397,40 +204,182 @@ def _text_similarity_pct(actual: str, predicted: str) -> float | None:
 # --------------------------------------------------------------------------
 
 @dataclass(eq=False)
-class Phone:
-    """One connected phone page."""
+class AudioSource:
+    """One active laptop microphone audio stream."""
     name: str
-    ws: WebSocket
     sample_rate: int
     settings: dict
-    user_agent: str
+    device_label: str
     transport: str
-    device_id: str = ""       # random id that the page keeps, to know the same phone again
+    device_id: str = ""
     connected_at: float = field(default_factory=time.monotonic)
     last_audio_at: float = 0.0
     level: float = 0.0
     level_at: float = 0.0
-    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    async def send(self, message: dict) -> None:
-        async with self.send_lock:
-            try:
-                await self.ws.send_json(message)
-            except Exception:  # noqa: BLE001, S110 - any error means the phone is gone
-                pass  # its own handler cleans up
 
-    async def close(self, code: int, reason: str) -> None:
-        async with self.send_lock:
+def _default_input_index(sd) -> int | None:
+    """Returns the active default input device index across sounddevice versions."""
+    try:
+        return int(sd.query_devices(kind="input")["index"])
+    except Exception:  # noqa: BLE001
+        pair = sd.default.device
+        idx = pair[0] if hasattr(pair, "__getitem__") else pair
+        return int(idx) if idx is not None and int(idx) >= 0 else None
+
+
+def list_input_devices() -> list[dict]:
+    """Lists available microphone input devices via sounddevice."""
+    try:
+        import sounddevice as sd
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+        default_in = _default_input_index(sd)
+    except Exception:  # noqa: BLE001
+        return []
+
+    out: list[dict] = []
+    fallback: list[dict] = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        host_name = str(hostapis[int(dev["hostapi"])]["name"])
+        item = {
+            "index": int(idx),
+            "name": str(dev["name"]),
+            "hostapi": host_name,
+            "sample_rate": int(round(float(dev.get("default_samplerate") or 44100))),
+            "default": idx == default_in,
+        }
+        # Windows WDM-KS drivers often reject non-exclusive mono float32; keep as fallback only.
+        if "WDM-KS" in host_name:
+            fallback.append(item)
+        else:
+            out.append(item)
+    chosen = out if out else fallback
+    chosen.sort(key=lambda d: (not d["default"], d["index"]))
+    return chosen
+
+
+class LaptopMic:
+    """Streams uncompressed mono PCM audio from the laptop's microphone into Recorder."""
+
+    def __init__(self, recorder: "Recorder", device_idx: int | None = None, name: str = "laptop"):
+        self.recorder = recorder
+        self.device_idx = device_idx
+        self.name = name
+        self.source: AudioSource | None = None
+        self.devices: list[dict] = []
+        self.error: str | None = None
+        self._stream = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @staticmethod
+    def _pick_sample_rate(sd, dev_idx: int) -> int:
+        try:
+            sd.check_input_settings(device=dev_idx, samplerate=44100, channels=1, dtype="float32")
+            return 44100
+        except Exception:  # noqa: BLE001
+            info = sd.query_devices(dev_idx)
+            return int(round(float(info.get("default_samplerate") or 44100)))
+
+    async def start(self, device_idx: int | None = None) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.devices = list_input_devices()
+        self.stop()
+        self.error = None
+
+        try:
+            import sounddevice as sd
+        except Exception as e:  # noqa: BLE001
+            self.error = f"sounddevice unavailable: {e}"
+            log(f"Laptop mic error: {self.error}")
+            return
+
+        if device_idx is None:
+            default_in = _default_input_index(sd)
+            if default_in is not None and int(default_in) >= 0:
+                device_idx = int(default_in)
+            elif self.devices:
+                device_idx = int(self.devices[0]["index"])
+            else:
+                self.error = "No input microphone found on this laptop."
+                log(f"Laptop mic error: {self.error}")
+                return
+
+        try:
+            info = sd.query_devices(device_idx)
+            if int(info.get("max_input_channels", 0)) <= 0:
+                raise ValueError(f"Device #{device_idx} ({info['name']}) has no input channels.")
+            hostapis = sd.query_hostapis()
+            host_name = str(hostapis[int(info["hostapi"])]["name"])
+            sr = self._pick_sample_rate(sd, device_idx)
+            dev_label = f"{info['name']} [{host_name}]"
+            source = AudioSource(
+                name=self.name,
+                sample_rate=sr,
+                settings={
+                    "echoCancellation": False,
+                    "noiseSuppression": False,
+                    "autoGainControl": False,
+                    "sampleRate": sr,
+                    "channelCount": 1,
+                },
+                device_label=dev_label,
+                transport="Laptop Mic",
+                device_id=f"local:{device_idx}",
+            )
+            loop = self._loop
+
+            def _audio_cb(indata, _frames, _time_info, _status) -> None:
+                raw = np.ascontiguousarray(indata[:, 0], dtype="<f4").tobytes()
+                try:
+                    loop.call_soon_threadsafe(self.recorder.on_audio, source, raw)
+                except RuntimeError:
+                    pass
+
+            stream = sd.InputStream(
+                device=device_idx,
+                samplerate=sr,
+                channels=1,
+                dtype="float32",
+                blocksize=CHUNK_SAMPLES,
+                callback=_audio_cb,
+            )
+            stream.start()
+            self._stream = stream
+            self.device_idx = int(device_idx)
+            self.source = source
+            self.recorder.register_source(source)
+        except Exception as e:  # noqa: BLE001
+            self.stop()
+            self.error = f"Could not open microphone #{device_idx}: {e}"
+            log(f"Laptop mic error: {self.error}")
+
+    async def switch(self, device_idx: int) -> None:
+        if self.recorder.take is not None or self.recorder.session is not None or self.recorder.live is not None:
+            raise ValueError("Stop the active recording before switching the microphone.")
+        await self.start(device_idx=int(device_idx))
+        if self.error:
+            raise ValueError(self.error)
+
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
             try:
-                await self.ws.close(code=code, reason=reason)
-            except Exception:  # noqa: BLE001, S110 - the phone is gone already
+                stream.stop()
+                stream.close()
+            except Exception:  # noqa: BLE001
                 pass
+        source, self.source = self.source, None
+        if source is not None:
+            self.recorder.unregister_source(source)
 
 
 @dataclass(eq=False)
 class Track:
-    """Audio of one phone in one take."""
-    phone: Phone
+    """Audio of one input source in one take."""
+    source: AudioSource
     chunks: list = field(default_factory=list)
     samples: int = 0
     peak: float = 0.0
@@ -450,8 +399,8 @@ class Take:
 
 @dataclass(eq=False)
 class Segment:
-    """Audio of one phone connection in a dataset session. A reconnect starts a new segment."""
-    phone: Phone
+    """Audio of one stream segment in a dataset session."""
+    source: AudioSource
     file: str
     writer: sf.SoundFile
     chunks: TextIO            # <file>.chunks.csv: last sample of each chunk, arrival time
@@ -468,12 +417,12 @@ class Segment:
 
 @dataclass(eq=False)
 class Session:
-    """A dataset session: all phones record, every key press on the laptop is a label."""
+    """A dataset session: laptop microphone records, every key press is a label."""
     id: str
     folder: Path
     t0: float                 # monotonic time of the start; all times in the files count from here
     meta: dict
-    phones: list[str]         # phone names at the start (their positions must not change)
+    sources: list[str]
     input: TextIO             # input.jsonl: key presses and clock samples from the control page
     segments: dict[str, list[Segment]] = field(default_factory=dict)
     presses: int = 0
@@ -494,7 +443,7 @@ class Recorder:
         self._session_timer: asyncio.Task | None = None
         self._dataset: dict = {}
         self._dataset_at = -math.inf
-        self.phones: dict[str, Phone] = {}
+        self.sources: dict[str, AudioSource] = {}
         self.take: Take | None = None
         self.last: dict | None = None
         self.take_count = 0
@@ -506,68 +455,48 @@ class Recorder:
         self.live: dict | None = None
         self.last_decode: dict | None = None
         self._live_task: asyncio.Task | None = None
+        self.local_mic: LaptopMic | None = None
 
-    # -- phones -------------------------------------------------------------
+    # -- sources ------------------------------------------------------------
 
-    async def register(self, phone: Phone) -> str | None:
-        """Adds a phone. Returns an error text if the name is in use by another phone.
+    def register_source(self, source: AudioSource) -> None:
+        self.sources[source.name] = source
+        log(f"{source.name} connected ({source.transport}, {source.sample_rate} Hz)")
 
-        The same phone (same device id) always replaces its old connection, for
-        example after a reload. Another phone can take the name only if the old
-        connection sends no audio any more.
-        """
-        old = self.phones.get(phone.name)
-        if (old is not None and old.device_id != phone.device_id
-                and time.monotonic() - old.last_audio_at <= STALL_S):
-            log(f"{phone.name}: refused a second phone with the same name ({phone.transport})")
-            return f'Another phone is connected as "{phone.name}". Use a different name.'
-        self.phones[phone.name] = phone
-        log(f"{phone.name} connected ({phone.transport}, {phone.sample_rate} Hz)")
-        if old is not None:
-            await old.close(CLOSE_REPLACED, "Another page connected with this phone name.")
-        await phone.send(self._state_for(phone))
-        return None
-
-    def free_name(self) -> str:
-        n = 1
-        while f"phone{n}" in self.phones:
-            n += 1
-        return f"phone{n}"
-
-    def unregister(self, phone: Phone) -> None:
-        if self.phones.get(phone.name) is phone:
-            del self.phones[phone.name]
-            log(f"{phone.name} disconnected")
-        track = self._track_of(phone)
+    def unregister_source(self, source: AudioSource) -> None:
+        if self.sources.get(source.name) is source:
+            del self.sources[source.name]
+            log(f"{source.name} disconnected")
+        track = self._track_of(source)
         if track is not None:
             track.lost_connection = True
-        seg = self._segment_of(phone)
+        seg = self._segment_of(source)
         if seg is not None:
             seg.lost = True
             seg.close()
-            log(f"Session {self.session.id}: {phone.name} disconnected; its file {seg.file} stops here")
+            log(f"Session {self.session.id}: {source.name} stopped; file {seg.file} closed")
 
-    def on_audio(self, phone: Phone, data: bytes) -> None:
+    def on_audio(self, source: AudioSource, data: bytes) -> None:
         if not data or len(data) % 4:
             return
         samples = np.frombuffer(data, dtype="<f4")
         peak = float(np.max(np.abs(samples)))
         now = time.monotonic()
-        phone.last_audio_at = now
-        if peak >= phone.level or now - phone.level_at > LEVEL_HOLD_S:
-            phone.level, phone.level_at = peak, now
+        source.last_audio_at = now
+        if peak >= source.level or now - source.level_at > LEVEL_HOLD_S:
+            source.level, source.level_at = peak, now
 
-        track = self._track_of(phone)
+        track = self._track_of(source)
         if track is not None and not track.lost_connection and now >= self.take.starts_at:
             track.chunks.append(samples)
             track.samples += samples.size
             track.peak = max(track.peak, peak)
 
         session = self.session
-        if session is not None and phone.name in session.segments:
-            seg = self._segment_of(phone)
+        if session is not None and source.name in session.sources:
+            seg = self._segment_of(source)
             if seg is None:
-                seg = self._open_segment(session, phone)
+                seg = self._open_segment(session, source)
             if not seg.lost:
                 seg.writer.write(samples)
                 seg.samples += samples.size
@@ -575,48 +504,35 @@ class Recorder:
                 seg.chunks.write(f"{seg.samples},{now - session.t0:.6f}\n")
 
         live = self.live
-        if live is not None and live["on"] and phone.name == live["phone"]:
+        if live is not None and live["on"] and source.name == live["source"]:
             live["pending"].append(samples)
             live["fed"] += int(samples.size)
 
-    def _segment_of(self, phone: Phone) -> Segment | None:
+    def _segment_of(self, source: AudioSource) -> Segment | None:
         session = self.session
         if session is None:
             return None
-        segs = session.segments.get(phone.name)
-        return segs[-1] if segs and segs[-1].phone is phone else None
+        segs = session.segments.get(source.name)
+        return segs[-1] if segs and segs[-1].source is source else None
 
-    def _open_segment(self, session: Session, phone: Phone) -> Segment:
-        segs = session.segments[phone.name]
-        file = f"{phone.name}.wav" if not segs else f"{phone.name}-{len(segs) + 1}.wav"
-        writer = sf.SoundFile(str(session.folder / file), "w", samplerate=phone.sample_rate,
+    def _open_segment(self, session: Session, source: AudioSource) -> Segment:
+        segs = session.segments[source.name]
+        file = f"{source.name}.wav" if not segs else f"{source.name}-{len(segs) + 1}.wav"
+        writer = sf.SoundFile(str(session.folder / file), "w", samplerate=source.sample_rate,
                               channels=1, subtype="PCM_24")
         chunks = (session.folder / f"{Path(file).stem}.chunks.csv").open("w", encoding="utf-8", newline="")
-        seg = Segment(phone, file, writer, chunks)
+        seg = Segment(source, file, writer, chunks)
         segs.append(seg)
         if len(segs) > 1:
-            log(f"Session {session.id}: {phone.name} connected again; new file {file}")
+            log(f"Session {session.id}: {source.name} restarted; new file {file}")
         return seg
 
-    def _track_of(self, phone: Phone) -> Track | None:
+    def _track_of(self, source: AudioSource) -> Track | None:
         take = self.take
         if take is None:
             return None
-        track = take.tracks.get(phone.name)
-        return track if track is not None and track.phone is phone else None
-
-    def _state_for(self, phone: Phone) -> dict:
-        in_take = self._track_of(phone) is not None
-        in_session = self.session is not None and phone.name in self.session.segments
-        in_live = self.live is not None and bool(self.live.get("on")) and phone.name == self.live.get("phone")
-        return {
-            "type": "state",
-            "recording": in_take or in_session or in_live,
-            "key": self.take.label if in_take else "dataset" if in_session else "decode" if in_live else None,
-        }
-
-    async def _broadcast_state(self, phones: list[Phone]) -> None:
-        await asyncio.gather(*(p.send(self._state_for(p)) for p in phones))
+        track = take.tracks.get(source.name)
+        return track if track is not None and track.source is source else None
 
     # -- takes --------------------------------------------------------------
 
@@ -626,24 +542,23 @@ class Recorder:
         if self.session is not None:
             raise ValueError("A dataset session is running. Stop it first.")
         if self.live is not None:
-            raise ValueError("The live decoder is running. Stop it first.")
+            raise ValueError("The audio decoder is running. Stop it first.")
         base, label = parse_key(key_raw)
         if not math.isfinite(seconds) or not 0 <= seconds <= MAX_TAKE_S:
             raise ValueError(f"Seconds must be from 0 to {MAX_TAKE_S}.")
-        if not self.phones:
-            raise ValueError("No phone is connected.")
+        if not self.sources:
+            raise ValueError("No microphone is connected.")
 
         now = time.monotonic()
         self.take_count += 1
         take = Take(
             number=self.take_count, base=base, label=label, seconds=seconds,
             armed_at=now, starts_at=now + LEAD_IN_S,
-            tracks={name: Track(phone) for name, phone in self.phones.items()},
+            tracks={name: Track(src) for name, src in self.sources.items()},
         )
         self.take = take
         self._timer = asyncio.create_task(self._auto_stop(take, LEAD_IN_S + (seconds or MAX_TAKE_S)))
         log(f"Take {take.number}: recording '{base}' on {', '.join(take.tracks)}")
-        await self._broadcast_state(list(self.phones.values()))
 
     async def _auto_stop(self, take: Take, delay: float) -> None:
         await asyncio.sleep(delay)
@@ -660,8 +575,6 @@ class Recorder:
             self._timer.cancel()
         self._timer = None
 
-        targets = {id(p): p for p in [t.phone for t in take.tracks.values()] + list(self.phones.values())}
-        await self._broadcast_state(list(targets.values()))
         trim_s = MANUAL_STOP_TRIM_S if manual else 0.0
         duration = max(0.0, ended_at - take.starts_at - trim_s)
         async with self._save_lock:
@@ -698,8 +611,8 @@ class Recorder:
         results, files = [], []
         class_dir = self.spec_root / get_safe_class_name(take.label)
         for name, track in sorted(take.tracks.items()):
-            sr = track.phone.sample_rate
-            result = {"phone": name, "path": None, "seconds": 0.0, "sample_rate": sr,
+            sr = track.source.sample_rate
+            result = {"source": name, "path": None, "seconds": 0.0, "sample_rate": sr,
                       "peak": round(track.peak, 4), "clicks": None, "sounds": None, "warnings": []}
             results.append(result)
             audio = np.concatenate(track.chunks) if track.chunks else np.zeros(0, dtype=np.float32)
@@ -728,20 +641,20 @@ class Recorder:
                     if not result["clicks"]:
                         result["warnings"].append(
                             "No sound passed the click filter, so there are no spectrograms. "
-                            "Tap harder, or put the phone closer to the keyboard.")
+                            "Tap harder, or check the microphone gain.")
                 except Exception as e:  # noqa: BLE001 - the control panel shows it; the WAV is kept
                     result["warnings"].append(f"Spectrograms failed: {e}")
 
             missing_s = duration - audio.size / sr
             if track.lost_connection:
-                result["warnings"].append("The phone disconnected during the take. The file stops there.")
+                result["warnings"].append("The microphone stopped during the take. The file stops there.")
             elif duration > 0 and audio.size < MIN_COVERAGE * duration * sr and missing_s > 0.5:
                 result["warnings"].append(
-                    f"{missing_s:.1f} s of audio did not arrive. Keep the screen on and the page open.")
+                    f"{missing_s:.1f} s of audio did not arrive. Check the microphone input.")
             if track.peak < SILENCE_PEAK:
-                result["warnings"].append("Almost silent. Check the mic and the phone position.")
+                result["warnings"].append("Almost silent. Check the microphone selection and position.")
             elif track.peak >= CLIP_PEAK:
-                result["warnings"].append("The audio clips. Move the phone farther from the keyboard.")
+                result["warnings"].append("The audio clips. Lower the microphone gain.")
             extra = f" - {'; '.join(result['warnings'])}" if result["warnings"] else ""
             clicks = f", {result['clicks']} spectrograms" if result["clicks"] is not None else ""
             log(f"Take {take.number}: saved {result['path']} ({result['seconds']} s, "
@@ -756,9 +669,9 @@ class Recorder:
         if self.session is not None:
             raise ValueError("A dataset session is running.")
         if self.live is not None:
-            raise ValueError("The live decoder is running. Stop it first.")
-        if not self.phones:
-            raise ValueError("No phone is connected.")
+            raise ValueError("The audio decoder is running. Stop it first.")
+        if not self.sources:
+            raise ValueError("No microphone is connected.")
         sid = "s" + time.strftime("%Y%m%d-%H%M%S")
         folder = self.sessions_root / sid
         n = 2
@@ -767,12 +680,12 @@ class Recorder:
             n += 1
         folder.mkdir(parents=True)
         sid = folder.name
-        names = sorted(self.phones)
+        names = sorted(self.sources)
         meta = {
             "id": sid, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "typist": typist[:80], "note": note[:300],
-            "phones": names,
-            "phone_info": {n_: {"sample_rate": p.sample_rate, "settings": p.settings, "user_agent": p.user_agent,
-                                "transport": p.transport} for n_, p in sorted(self.phones.items())},
+            "sources": names,
+            "source_info": {n_: {"sample_rate": s.sample_rate, "settings": s.settings, "device_label": s.device_label,
+                                 "transport": s.transport} for n_, s in sorted(self.sources.items())},
             "segments": [], "duration_s": None,
         }
         if isinstance(keys, list) and keys:  # focused mini session: only these keys
@@ -780,7 +693,7 @@ class Recorder:
             meta["focus_target"] = int(target) if isinstance(target, (int, float)) else 0
         (folder / "session.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         session = Session(
-            id=sid, folder=folder, t0=time.monotonic(), meta=meta, phones=names,
+            id=sid, folder=folder, t0=time.monotonic(), meta=meta, sources=names,
             input=(folder / "input.jsonl").open("a", encoding="utf-8", buffering=1),
             segments={name: [] for name in names},
         )
@@ -788,7 +701,6 @@ class Recorder:
         self._session_timer = asyncio.create_task(self._auto_stop_session(session))
         log(f"Session {sid}: dataset recording on {', '.join(names)}"
             + (f" (typist {meta['typist']})" if meta["typist"] else ""))
-        await self._broadcast_state(list(self.phones.values()))
 
     async def _auto_stop_session(self, session: Session) -> None:
         await asyncio.sleep(MAX_SESSION_S)
@@ -846,14 +758,13 @@ class Recorder:
         if self._session_timer is not None and self._session_timer is not asyncio.current_task():
             self._session_timer.cancel()
         self._session_timer = None
-        await self._broadcast_state(list(self.phones.values()))
 
         segments = []
-        for name in session.phones:
+        for name in session.sources:
             for seg in session.segments[name]:
                 seg.close()
-                segments.append({"phone": name, "file": seg.file, "chunks": f"{Path(seg.file).stem}.chunks.csv",
-                                 "sample_rate": seg.phone.sample_rate, "seconds": round(seg.samples / seg.phone.sample_rate, 2),
+                segments.append({"source": name, "file": seg.file, "chunks": f"{Path(seg.file).stem}.chunks.csv",
+                                 "sample_rate": seg.source.sample_rate, "seconds": round(seg.samples / seg.source.sample_rate, 2),
                                  "peak": round(seg.peak, 4), "lost_connection": seg.lost})
         session.input.close()
         meta = session.meta
@@ -909,15 +820,15 @@ class Recorder:
 
     # -- live decoding ------------------------------------------------------
 
-    async def start_live(self, phone_name: str = "") -> None:
-        """Starts batch audio recording from one phone for full-clip decoding on submit."""
+    async def start_live(self, source_name: str = "") -> None:
+        """Starts batch audio recording from the laptop mic for full-clip decoding on submit."""
         if self.take is not None or self.session is not None:
             raise ValueError("Stop the recording first.")
         if self.live is not None:
             raise ValueError("An audio recording or decode is already running.")
-        if not self.phones:
-            raise ValueError("No phone is connected.")
-        name = phone_name if phone_name in self.phones else min(self.phones)
+        if not self.sources:
+            raise ValueError("No microphone is connected.")
+        name = source_name if source_name in self.sources else min(self.sources)
         model_path = PROJECT_ROOT / "models" / "best_classifier.pt"
         if not model_path.exists():
             raise ValueError("No trained model yet. Train one first: python src/classifier.py --train")
@@ -925,18 +836,17 @@ class Recorder:
         self.live = {
             "on": True,
             "processing": False,
-            "phone": name,
+            "source": name,
             "loading": True,
             "predictor": None,
             "classes": None,
-            "sr": self.phones[name].sample_rate,
+            "sr": self.sources[name].sample_rate,
             "pending": [],
             "fed": 0,
             "started_at": time.monotonic(),
             "error": None,
         }
         log(f"Batch decoder: loading the model, recording from {name}")
-        await self._broadcast_state(list(self.phones.values()))
         self._live_task = asyncio.create_task(self._live_preload(self.live))
 
     async def stop_live(self, clear_result: bool = False) -> None:
@@ -949,8 +859,6 @@ class Recorder:
         if self._live_task is not None and self._live_task is not asyncio.current_task():
             self._live_task.cancel()
         self._live_task = None
-        if self.phones:
-            await self._broadcast_state(list(self.phones.values()))
         log("Batch decoder: stopped")
 
     async def submit_live(self, typed_text: str = "") -> dict | None:
@@ -962,8 +870,6 @@ class Recorder:
             raise ValueError("Already processing the submitted audio.")
         live["on"] = False
         live["processing"] = True
-        if self.phones:
-            await self._broadcast_state(list(self.phones.values()))
         task = self._live_task
         if task is not None and not task.done():
             try:
@@ -973,7 +879,7 @@ class Recorder:
         try:
             if live.get("error"):
                 self.last_decode = {
-                    "phone": live["phone"],
+                    "source": live["source"],
                     "classes": live.get("classes"),
                     "typed_text": typed_text,
                     "raw_text": "",
@@ -1006,7 +912,7 @@ class Recorder:
             raw_acc = _text_similarity_pct(typed_text, result["raw_text"])
             dec_acc = _text_similarity_pct(typed_text, result["decoded_text"])
             self.last_decode = {
-                "phone": live["phone"],
+                "source": live["source"],
                 "classes": live.get("classes"),
                 "typed_text": typed_text,
                 "raw_text": result["raw_text"],
@@ -1019,7 +925,7 @@ class Recorder:
                 "error": None,
             }
             log(
-                f"Batch decoder ({live['phone']}): "
+                f"Batch decoder ({live['source']}): "
                 f"{result['detected_clicks']} clicks ({result['duration_sec']:.1f}s) -> "
                 f"{result['decoded_text'] or result['raw_text'] or '(none)'}"
                 + (f" | typed={typed_text!r} (raw {raw_acc}%, dec {dec_acc}%)" if typed_text else "")
@@ -1027,7 +933,7 @@ class Recorder:
             return self.last_decode
         except Exception as e:  # noqa: BLE001 - shown in the panel
             self.last_decode = {
-                "phone": live["phone"],
+                "source": live["source"],
                 "classes": live.get("classes"),
                 "typed_text": typed_text,
                 "raw_text": "",
@@ -1044,8 +950,6 @@ class Recorder:
         finally:
             self.live = None
             self._live_task = None
-            if self.phones:
-                await self._broadcast_state(list(self.phones.values()))
 
     async def _live_preload(self, live: dict) -> None:
         """Loads the classifier in the background while audio recording starts."""
@@ -1055,7 +959,7 @@ class Recorder:
             live["predictor"] = predictor
             live["classes"] = predictor.classes
             live["loading"] = False
-            log(f"Batch decoder: model ready ({len(predictor.classes or [])} keys), recording {live['phone']}")
+            log(f"Batch decoder: model ready ({len(predictor.classes or [])} keys), recording {live['source']}")
         except Exception as e:  # noqa: BLE001 - shown in the panel
             live["error"] = f"Could not load the model: {e}"
             live["loading"] = False
@@ -1067,10 +971,10 @@ class Recorder:
             return {
                 "on": bool(live["on"]),
                 "processing": bool(live["processing"]),
-                "phone": live["phone"],
+                "source": live["source"],
                 "loading": bool(live["loading"]),
                 "error": live["error"],
-                "connected": live["phone"] in self.phones,
+                "connected": live["source"] in self.sources,
                 "classes": live["classes"],
                 "elapsed": round(time.monotonic() - live["started_at"], 1),
                 "duration_sec": round(live["fed"] / max(1, int(live["sr"])), 1),
@@ -1081,10 +985,10 @@ class Recorder:
             return {
                 "on": False,
                 "processing": False,
-                "phone": res.get("phone", ""),
+                "source": res.get("source", ""),
                 "loading": False,
                 "error": res.get("error"),
-                "connected": res.get("phone", "") in self.phones,
+                "connected": res.get("source", "") in self.sources,
                 "classes": res.get("classes"),
                 "elapsed": 0.0,
                 "duration_sec": res.get("duration_sec", 0.0),
@@ -1095,7 +999,7 @@ class Recorder:
     # -- status -------------------------------------------------------------
 
     def progress(self) -> dict:
-        """WAV files per phone folder and key, and spectrograms per key (all sources)."""
+        """WAV files per source folder and key, and spectrograms per key (all sources)."""
         now = time.monotonic()
         if now - self._progress_at < PROGRESS_CACHE_S:
             return self._progress
@@ -1121,20 +1025,20 @@ class Recorder:
 
     def status(self) -> dict:
         now = time.monotonic()
-        phones = []
-        for name in sorted(self.phones):
-            p = self.phones[name]
-            stalled = now - p.last_audio_at > STALL_S
-            phones.append({
+        sources = []
+        for name in sorted(self.sources):
+            s = self.sources[name]
+            stalled = now - s.last_audio_at > STALL_S
+            sources.append({
                 "name": name,
-                "transport": p.transport,
-                "sample_rate": p.sample_rate,
-                "settings": p.settings,
-                "user_agent": p.user_agent,
-                "level": 0.0 if stalled or now - p.level_at > 2 * LEVEL_HOLD_S else round(p.level, 4),
+                "transport": s.transport,
+                "sample_rate": s.sample_rate,
+                "settings": s.settings,
+                "device_label": s.device_label,
+                "level": 0.0 if stalled or now - s.level_at > 2 * LEVEL_HOLD_S else round(s.level, 4),
                 "stalled": stalled,
-                "silent_s": round(now - p.last_audio_at, 1) if p.last_audio_at else None,
-                "in_take": self._track_of(p) is not None or self._segment_of(p) is not None,
+                "silent_s": round(now - s.last_audio_at, 1) if s.last_audio_at else None,
+                "in_take": self._track_of(s) is not None or self._segment_of(s) is not None,
             })
         take = None
         if self.take is not None:
@@ -1143,8 +1047,8 @@ class Recorder:
                 "number": t.number, "key": t.label, "base": t.base, "seconds": t.seconds,
                 "lead_in": round(max(0.0, t.starts_at - now), 2),
                 "elapsed": round(max(0.0, now - t.starts_at), 2),
-                "phones": [{"name": n, "seconds": round(tr.samples / tr.phone.sample_rate, 1),
-                            "lost": tr.lost_connection} for n, tr in sorted(t.tracks.items())],
+                "sources": [{"name": n, "seconds": round(tr.samples / tr.source.sample_rate, 1),
+                             "lost": tr.lost_connection} for n, tr in sorted(t.tracks.items())],
             }
         session = None
         if self.session is not None:
@@ -1152,13 +1056,13 @@ class Recorder:
             session = {
                 "id": s.id, "elapsed": round(now - s.t0, 1), "max_s": MAX_SESSION_S, "presses": s.presses,
                 "key_counts": s.key_counts, "last_key": s.last_key, "typist": s.meta["typist"],
-                "phones": [{"name": n, "seconds": round(sum(g.samples / g.phone.sample_rate for g in s.segments[n]), 1),
-                            "files": len(s.segments[n]),
-                            "lost": bool(s.segments[n]) and s.segments[n][-1].lost or n not in self.phones}
-                           for n in s.phones],
+                "sources": [{"name": n, "seconds": round(sum(g.samples / g.source.sample_rate for g in s.segments[n]), 1),
+                             "files": len(s.segments[n]),
+                             "lost": bool(s.segments[n]) and s.segments[n][-1].lost or n not in self.sources}
+                            for n in s.sources],
             }
         return {
-            "phones": phones,
+            "sources": sources,
             "take": take,
             "saving": self._save_lock.locked(),
             "last": self.last,
@@ -1171,6 +1075,11 @@ class Recorder:
             "progress": self.progress(),
             "out_dir": display_path(self.out_root),
             "spec_dir": display_path(self.spec_root),
+            "mic": {
+                "active": self.local_mic.device_idx,
+                "error": self.local_mic.error,
+                "devices": self.local_mic.devices,
+            } if self.local_mic is not None else None,
         }
 
 
@@ -1178,55 +1087,17 @@ class Recorder:
 # Web app
 # --------------------------------------------------------------------------
 
-def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: int | None) -> Starlette:
+def build_app(recorder: Recorder) -> Starlette:
     targets = {c: 0 if c in SHIFTED_CLASSES else PRESS_TARGET if len(c) == 1 and c.isalpha() or c == "space"
                else PRESS_TARGET_OTHER for c in CLASSES}
     classes = [{"char": c, "stem": get_safe_class_name(c), "target": targets[c]} for c in CLASSES]
-    control_html = (CONTROL_HTML
-                    .replace("__CLASSES__", json.dumps(classes).replace("</", "<\\/"))
-                    .replace("__LINKS__", json.dumps(links).replace("</", "<\\/")))
-    phone_html = (PHONE_HTML
-                  .replace("__CHUNK__", str(CHUNK_SAMPLES))
-                  .replace("__HTTPS_PORT__", json.dumps(https_port))
-                  .replace("__CA_FILE__", CA_FILE_NAME))
-
-    def visitor(request: Request) -> str:
-        host = request.client.host if request.client else "?"
-        ua = request.headers.get("user-agent", "")
-        kind = "iPhone" if re.search(r"iPhone|iPad", ua) else "Android" if "Android" in ua else "computer"
-        return f"{host} ({kind})"
-
-    async def phone_page(request: Request):
-        # Shows in the terminal that a phone reached the laptop (the WebSocket comes later).
-        page = "recorder page (HTTPS)" if request.url.scheme == "https" else "setup page (HTTP)"
-        log(f"{visitor(request)} opened the {page}")
-        return HTMLResponse(phone_html, headers={"Cache-Control": "no-store"})
+    control_html = CONTROL_HTML.replace("__CLASSES__", json.dumps(classes).replace("</", "<\\/"))
 
     async def control_page(request: Request):
         return HTMLResponse(control_html, headers={"Cache-Control": "no-store"})
 
-    async def worklet(request: Request):
-        return Response(WORKLET_JS, media_type="text/javascript", headers={"Cache-Control": "no-store"})
-
-    async def ca_cert(request: Request):
-        """The local certificate authority (public part only), for the phones to install."""
-        if certs is None:
-            return PlainTextResponse("HTTPS is off on the laptop: pip install cryptography, then restart.",
-                                     status_code=404)
-        # iPhone: this type opens the profile installer. Android: a plain download to
-        # the Downloads folder, because Android installs CA certificates only from Settings.
-        ios = re.search(r"iPhone|iPad", request.headers.get("user-agent", "")) is not None
-        log(f"{visitor(request)} downloaded the certificate")
-        return Response(certs.ca_der,
-                        media_type="application/x-x509-ca-cert" if ios else "application/octet-stream",
-                        headers={"Content-Disposition": f'attachment; filename="{CA_FILE_NAME}"',
-                                 "Cache-Control": "no-store"})
-
     async def api_status(request: Request):
         return JSONResponse(recorder.status(), headers={"Cache-Control": "no-store"})
-
-    async def api_free_name(request: Request):
-        return JSONResponse({"name": recorder.free_name()}, headers={"Cache-Control": "no-store"})
 
     def error(text: str) -> JSONResponse:
         return JSONResponse({"error": text}, status_code=400)
@@ -1302,9 +1173,9 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
             body = await request.json()
         except ValueError:
             body = {}
-        phone = str(body.get("phone", "")) if isinstance(body, dict) else ""
+        source = str(body.get("source", "")) if isinstance(body, dict) else ""
         try:
-            await recorder.start_live(phone)
+            await recorder.start_live(source)
         except ValueError as e:
             return error(str(e))
         return JSONResponse(recorder.status())
@@ -1330,6 +1201,20 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         await recorder.stop_live(clear_result=clear)
         return JSONResponse(recorder.status())
 
+    async def api_mic_select(request: Request):
+        if recorder.local_mic is None:
+            return error("Laptop microphone is not enabled.")
+        try:
+            body = await request.json()
+            device = int(body["device"])
+        except (ValueError, TypeError, KeyError):
+            return error("Expected a microphone device id.")
+        try:
+            await recorder.local_mic.switch(device)
+        except ValueError as e:
+            return error(str(e))
+        return JSONResponse(recorder.status())
+
     async def input_socket(ws: WebSocket):
         """Key presses of the control page. The page sends its own clock in each message."""
         await ws.accept()
@@ -1344,49 +1229,10 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         except (WebSocketDisconnect, RuntimeError, KeyError):
             pass
 
-    async def phone_socket(ws: WebSocket):
-        await ws.accept()
-        try:
-            hello = await asyncio.wait_for(ws.receive_json(), HELLO_TIMEOUT_S)
-            name, rate, settings, user_agent, device_id = parse_hello(hello)
-        except WebSocketDisconnect:
-            return
-        except ValueError as e:  # also bad JSON
-            await ws.close(code=CLOSE_REJECTED, reason=str(e))
-            return
-        except (asyncio.TimeoutError, KeyError, RuntimeError):  # noqa: UP041 - Python 3.10; no hello or binary first
-            await ws.close(code=CLOSE_REJECTED, reason="Expected a hello message.")
-            return
-
-        host = ws.client.host if ws.client else ""
-        if host in ("127.0.0.1", "::1", "localhost"):
-            transport = "USB / localhost"
-        else:
-            transport = "Wi-Fi, HTTPS" if ws.url.scheme == "wss" else "Wi-Fi"
-        phone = Phone(name, ws, rate, settings, user_agent, transport, device_id)
-        refused = await recorder.register(phone)
-        if refused:
-            await ws.close(code=CLOSE_REJECTED, reason=refused)
-            return
-        try:
-            while True:
-                message = await ws.receive()
-                if message["type"] == "websocket.disconnect":
-                    break
-                if message.get("bytes"):
-                    recorder.on_audio(phone, message["bytes"])
-        except (WebSocketDisconnect, RuntimeError):
-            pass
-        finally:
-            recorder.unregister(phone)
-
     return Starlette(routes=[
-        Route("/", phone_page),
+        Route("/", control_page),
         Route("/control", control_page),
-        Route("/capture-worklet.js", worklet),
-        Route("/ca", ca_cert),
         Route("/api/status", api_status),
-        Route("/api/free-name", api_free_name),
         Route("/api/start", api_start, methods=["POST"]),
         Route("/api/stop", api_stop, methods=["POST"]),
         Route("/api/delete-last", api_delete_last, methods=["POST"]),
@@ -1396,102 +1242,77 @@ def build_app(recorder: Recorder, links: dict, certs: Certs | None, https_port: 
         Route("/api/live/start", api_live_start, methods=["POST"]),
         Route("/api/live/submit", api_live_submit, methods=["POST"]),
         Route("/api/live/stop", api_live_stop, methods=["POST"]),
-        WebSocketRoute("/ws/phone", phone_socket),
+        Route("/api/mic/select", api_mic_select, methods=["POST"]),
         WebSocketRoute("/ws/input", input_socket),
     ])
 
 
-async def serve(out_root: Path, spec_root: Path, sessions_root: Path, links: dict, certs: Certs | None,
-                https_port: int | None, server_args: list[dict]) -> None:
-    """Runs the HTTP and HTTPS servers in one event loop, so they share the recorder.
-
-    The recorder is made here, inside the running loop, because it holds asyncio objects.
-    """
+async def serve(out_root: Path, spec_root: Path, sessions_root: Path, server_args: list[dict],
+                mic_device: int | None = None, mic_name: str = "laptop") -> None:
+    """Runs the web control server and streams audio directly from the laptop microphone."""
     threading.Thread(target=warm_up_spectrograms, daemon=True).start()
     recorder = Recorder(out_root, spec_root, sessions_root)
-    app = build_app(recorder, links, certs, https_port)
+    recorder.local_mic = LaptopMic(recorder, device_idx=mic_device, name=mic_name)
+    await recorder.local_mic.start(device_idx=mic_device)
+    app = build_app(recorder)
     servers = [uvicorn.Server(uvicorn.Config(app, **kw)) for kw in server_args]
     tasks = [asyncio.create_task(s.serve()) for s in servers]
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for s in servers:
-        s.should_exit = True
-    await asyncio.gather(*pending, return_exceptions=True)
-    if recorder.live is not None:
-        await recorder.stop_live()
-    if recorder.session is not None:  # Ctrl+C during a dataset session: keep its files usable
-        await recorder.stop_session()
-    for task in done:
-        task.result()
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for s in servers:
+            s.should_exit = True
+        await asyncio.gather(*pending, return_exceptions=True)
+        if recorder.live is not None:
+            await recorder.stop_live()
+        if recorder.session is not None:  # Ctrl+C during a dataset session: keep its files usable
+            await recorder.stop_session()
+        for task in done:
+            task.result()
+    finally:
+        if recorder.local_mic is not None:
+            recorder.local_mic.stop()
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Record raw mic audio from several phones at the same time.")
-    ap.add_argument("--port", type=int, default=HTTP_PORT,
-                    help="HTTP port: control panel, phone setup page, Android with adb reverse")
-    ap.add_argument("--https-port", type=int, default=HTTPS_PORT, help="HTTPS port: phones on Wi-Fi")
-    ap.add_argument("--certs", type=Path, default=CERT_DIR,
-                    help="Folder for the certificates that the server makes")
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Folder for the WAV files")
+    ap = argparse.ArgumentParser(description="Record raw keystroke audio directly from the laptop microphone.")
+    ap.add_argument("--port", type=int, default=HTTP_PORT, help="HTTP port for the control panel (default: 8000)")
+    ap.add_argument("--mic", type=int, default=None, help="Input microphone device index (default: system mic)")
+    ap.add_argument("--mic-name", default="laptop", help="Folder/prefix name for the laptop mic (default: laptop)")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Folder for the single-key WAV files")
     ap.add_argument("--spec-out", type=Path, default=DEFAULT_SPEC, help="Folder for the spectrograms")
     ap.add_argument("--sessions", type=Path, default=SESSIONS_DIR, help="Folder for the dataset sessions")
     args = ap.parse_args()
 
-    ips = local_ips()
-    ip = ips[0] if ips else None
-    certs = ensure_certs(args.certs.resolve(), ips)
-    https_port = args.https_port if certs else None
-    links = {
-        "control": f"http://localhost:{args.port}/control",
-        "setup": f"http://{ip}:{args.port}" if ip and certs else None,
-        "wifi": f"https://{ip}:{args.https_port}" if ip and certs else None,
-        "usb": f"http://localhost:{args.port}",
-        "adb": f"adb reverse tcp:{args.port} tcp:{args.port}",
-    }
-
-    busy = [p for p in ([args.port] + ([args.https_port] if certs else [])) if port_in_use(p)]
-    if busy:
-        ports = " and ".join(map(str, busy))
-        print(f"{'Ports' if len(busy) > 1 else 'Port'} {ports} {'are' if len(busy) > 1 else 'is'} in use "
-              f"by another program, for example another phone_recorder.py or mobile_server.py. "
-              f"Close it, or start with other ports (--port, --https-port).")
+    if port_in_use(args.port):
+        print(f"Port {args.port} is in use by another program. Close it, or start with --port.")
         sys.exit(1)
 
     out_root, spec_root, sessions_root = args.out.resolve(), args.spec_out.resolve(), args.sessions.resolve()
-    # Phones keep WebSockets open; do not wait for them longer than 2 s on Ctrl+C.
-    common = {"host": "0.0.0.0", "log_level": "warning", "ws_ping_interval": 10, "ws_ping_timeout": 10,
-              "timeout_graceful_shutdown": 2}
+    common = {"host": "127.0.0.1", "log_level": "warning",
+              "ws_ping_interval": 10, "ws_ping_timeout": 10, "timeout_graceful_shutdown": 2}
     server_args = [{"port": args.port, **common}]
-    if certs:
-        server_args.append({"port": args.https_port, "ssl_certfile": str(certs.server_cert),
-                            "ssl_keyfile": str(certs.server_key), **common})
+
+    devices = list_input_devices()
+    selected = next((d for d in devices if d["index"] == args.mic), None) if args.mic is not None else (devices[0] if devices else None)
 
     line = "=" * 72
     print(line)
-    print("  PHONE RECORDER  -  raw mic audio from several phones -> spectrograms")
+    print("  LAPTOP RECORDER  -  laptop microphone -> dataset & classifier")
     print(line)
-    print(f"  Control panel (open on this laptop):  {links['control']}")
-    print()
-    if links["wifi"]:
-        print(f"  Phones on Wi-Fi:  open  {links['setup']}  on the phone.")
-        print("                    The page shows the one-time setup. After it, use")
-        print(f"                    {links['wifi']}")
-        print("                    Chrome asks 'Connect to nearby devices?': tap Continue, then Allow.")
-        if certs.new_ca:
-            print("                    NEW certificate: install it again on each phone (setup page).")
-    elif certs is None:
-        print("  Phones on Wi-Fi:  HTTPS is off because 'cryptography' is missing.")
-        print("                    Run: pip install -r requirements.txt   then start again.")
+    print(f"  Control panel:    http://localhost:{args.port}/control")
+    if selected:
+        print(f"  Microphone:       #{selected['index']} {selected['name']} [{selected['hostapi']}] ({selected['sample_rate']} Hz)")
     else:
-        print("  Phones on Wi-Fi:  no network found. Connect the laptop to Wi-Fi and start again.")
-    print(f"  Android on USB:   {links['adb']}   then open  {links['usb']}")
+        print("  Microphone:       default system input (check panel if missing)")
     print()
-    print(f"  WAV files:        {display_path(out_root)}/<phone>/<key>.wav")
-    print(f"  Spectrograms:     {display_path(spec_root)}/<key>/<phone>-<file>__NNN.npy")
     print(f"  Dataset sessions: {display_path(sessions_root)}/<session>/")
+    print(f"  Spectrograms:     {display_path(spec_root)}/<key>/{args.mic_name}-<session>__NNN.npy")
+    print(f"  Single-key WAVs:  {display_path(out_root)}/{args.mic_name}/<key>.wav")
     print(line, flush=True)
 
     try:
-        asyncio.run(serve(out_root, spec_root, sessions_root, links, certs, https_port, server_args))
+        asyncio.run(serve(out_root, spec_root, sessions_root, server_args,
+                          mic_device=args.mic, mic_name=args.mic_name))
     except KeyboardInterrupt:
         pass
 
@@ -1499,36 +1320,6 @@ def main() -> None:
 # --------------------------------------------------------------------------
 # Pages
 # --------------------------------------------------------------------------
-
-WORKLET_JS = """
-// Collects mic samples into fixed-size chunks and gives them to the page.
-class CaptureProcessor extends AudioWorkletProcessor {
-  constructor(options) {
-    super();
-    this.size = (options.processorOptions && options.processorOptions.chunk) || 2048;
-    this.buf = new Float32Array(this.size);
-    this.n = 0;
-  }
-  process(inputs) {
-    const channel = inputs[0] && inputs[0][0];
-    if (!channel) return true;
-    let i = 0;
-    while (i < channel.length) {
-      const count = Math.min(channel.length - i, this.size - this.n);
-      this.buf.set(channel.subarray(i, i + count), this.n);
-      this.n += count;
-      i += count;
-      if (this.n === this.size) {
-        this.port.postMessage(this.buf, [this.buf.buffer]);
-        this.buf = new Float32Array(this.size);
-        this.n = 0;
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('capture', CaptureProcessor);
-"""
 
 SHARED_CSS = """
 :root {
@@ -1591,390 +1382,12 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 [hidden] { display: none !important; }
 """
 
-PHONE_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0d1117">
-<title>Phone Recorder</title>
-<style>
-""" + SHARED_CSS + """
-body {
-  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
-           max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-}
-main { max-width: 480px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-header { padding: 4px 2px 0; }
-label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; }
-input {
-  width: 100%; font: inherit; font-size: 1.05rem; color: var(--bright); background: #05070a;
-  border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; min-height: 46px;
-}
-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
-input:disabled { color: var(--muted); }
-#start { width: 100%; margin-top: 12px; }
-.status { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-.rec-banner {
-  display: flex; align-items: center; justify-content: center; gap: 10px; padding: 18px 12px;
-  border-radius: 12px; background: var(--danger); color: #fff; font-weight: 700; font-size: 1.15rem;
-}
-.rec-banner .dot { width: 12px; height: 12px; border-radius: 50%; background: #fff; animation: blink 1s steps(2, start) infinite; }
-.rec-banner .key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(0,0,0,0.25); padding: 2px 10px; border-radius: 6px; }
-.meter-row { display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--muted); margin: 0 0 6px; }
-.meter-row span:last-child { font-variant-numeric: tabular-nums; }
-.facts { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
-.hint { color: var(--muted); font-size: 0.82rem; text-align: center; padding: 0 8px; }
-#resume { width: 100%; margin-top: 12px; }
-.steps { list-style: none; counter-reset: step; display: flex; flex-direction: column; gap: 18px; }
-.steps li { counter-increment: step; position: relative; padding-left: 36px; }
-.steps li::before {
-  content: counter(step); position: absolute; left: 0; top: -1px; width: 24px; height: 24px; border-radius: 50%;
-  background: var(--accent-bg); color: var(--accent); font-weight: 700; font-size: 0.82rem;
-  display: flex; align-items: center; justify-content: center;
-}
-.steps p { font-size: 0.92rem; margin-bottom: 10px; }
-.steps b { color: var(--bright); font-weight: 600; }
-.steps .btn { width: 100%; }
-.note { color: var(--muted); font-size: 0.8rem; margin-top: 8px; }
-.steps p.note { margin-bottom: 0; }
-#setup > .note { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
-#secure-url { overflow-wrap: anywhere; color: var(--text); }
-.notice { border-color: rgba(88, 166, 255, 0.55); }
-.notice p { font-size: 0.92rem; margin-bottom: 10px; }
-.notice .mono { color: var(--bright); overflow-wrap: anywhere; }
-.notice .btn { width: 100%; margin-top: 4px; }
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <h1>Phone Recorder</h1>
-    <p class="sub">Sends raw mic audio to the laptop. The laptop starts and stops the recording.</p>
-  </header>
-
-  <div id="rec-banner" class="rec-banner" hidden><span class="dot"></span>REC<span id="rec-key" class="key"></span></div>
-
-  <section id="name-card" class="card">
-    <label for="name">Phone name</label>
-    <input id="name" maxlength="32" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <button id="start" class="btn primary" type="button">Start microphone</button>
-    <p id="error" class="error"></p>
-  </section>
-
-  <section id="desktop-note" class="card notice" hidden>
-    <h2>This page is for the phones</h2>
-    <p>Open <span id="phone-addr" class="mono"></span> in Chrome on each phone, not on the laptop.</p>
-    <p>On the laptop that runs the server, use the control panel:</p>
-    <a id="control-link" class="btn primary" href="/control">Open the control panel</a>
-  </section>
-
-  <section id="setup" class="card" hidden>
-    <h2>One-time setup for this phone</h2>
-    <ol class="steps">
-      <li>
-        <p>Download the certificate of the laptop.</p>
-        <a class="btn" href="/ca" download="__CA_FILE__">Download certificate</a>
-      </li>
-      <li id="install-android">
-        <p>Open <b>Settings</b>, search for <b>CA certificate</b> and open it. Tap <b>Install anyway</b>,
-          unlock the phone, then select <b>__CA_FILE__</b> in Downloads.</p>
-        <p class="note">If the phone has no screen lock, Android asks you to set a PIN first.</p>
-      </li>
-      <li id="install-ios" hidden>
-        <p>Tap <b>Allow</b>. Open <b>Settings &gt; General &gt; VPN &amp; Device Management</b> and install the
-          profile. Then open <b>Settings &gt; General &gt; About &gt; Certificate Trust Settings</b> and turn on
-          full trust for <b>Keyboard Channel local CA</b>.</p>
-      </li>
-      <li>
-        <p>Open the recorder.</p>
-        <a id="secure-link" class="btn primary" href="#">Open the recorder</a>
-        <p class="note">If the browser says "Your connection is not private", the certificate is not
-          installed yet. Do step 2 again.</p>
-      </li>
-    </ol>
-    <p class="note">Next time, open <span id="secure-url" class="mono"></span> directly.</p>
-  </section>
-
-  <section id="live" class="card" hidden>
-    <div class="status">
-      <span id="conn" class="pill">Connecting</span>
-      <span id="mic" class="pill ok">Mic on</span>
-    </div>
-    <div class="meter-row"><span>Level</span><span id="db">-</span></div>
-    <div class="meter"><div id="meter-fill"></div></div>
-    <dl class="facts">
-      <dt>Sample rate</dt><dd id="f-rate">-</dd>
-      <dt>Echo cancellation</dt><dd id="f-ec">-</dd>
-      <dt>Noise suppression</dt><dd id="f-ns">-</dd>
-      <dt>Auto gain</dt><dd id="f-agc">-</dd>
-      <dt>Screen stays on</dt><dd id="f-wake">-</dd>
-    </dl>
-    <button id="resume" class="btn" type="button" hidden>Tap to resume audio</button>
-  </section>
-
-  <p id="hint" class="hint">Keep this page open and the screen on. Turn on Do Not Disturb. Do not move the phone between takes.</p>
-</main>
-
-<script>
-const CHUNK = __CHUNK__;
-const HTTPS_PORT = __HTTPS_PORT__;
-const $ = (id) => document.getElementById(id);
-const nameInput = $('name'), startBtn = $('start'), errorEl = $('error');
-let phoneName = '', stream = null, ctx = null, ws = null, wsReady = false, nameTouched = false;
-let reconnectTimer = null, wakeLock = null, meterPeak = 0, rendering = false, slowSince = 0;
-
-function store(key, value) { try { localStorage.setItem(key, value); } catch (e) {} }
-function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
-
-// The same phone keeps its name after a reload; another phone cannot take it by mistake.
-let deviceId = load('deviceId');
-if (!deviceId) { deviceId = Math.random().toString(36).slice(2) + Date.now().toString(36); store('deviceId', deviceId); }
-
-nameInput.value = new URLSearchParams(location.search).get('name') || load('phoneName') || '';
-if (!nameInput.value) {
-  nameInput.value = 'phone1';
-  fetch('/api/free-name', { cache: 'no-store' }).then((r) => r.json()).then((j) => {
-    if (j.name && !nameTouched && !phoneName) { nameInput.value = j.name; updateSecureLink(); }
-  }).catch(() => {});
-}
-nameInput.addEventListener('input', () => { nameTouched = true; updateSecureLink(); });
-
-function updateSecureLink() {
-  if (!HTTPS_PORT) return;
-  const base = 'https://' + location.hostname + ':' + HTTPS_PORT + '/';
-  const name = nameInput.value.trim().toLowerCase();
-  $('secure-link').href = base + (name ? '?name=' + encodeURIComponent(name) : '');
-  $('secure-url').textContent = base;
-}
-
-// Plain http over Wi-Fi: the browser gives no mic, so show the one-time setup instead.
-// On a computer, explain that this address is for the phones.
-const isPhone = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ||
-  (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));  // iPad reports Macintosh
-if (!window.isSecureContext) {
-  startBtn.hidden = true;
-  if (!isPhone) {
-    $('phone-addr').textContent = location.origin;
-    $('desktop-note').hidden = false;
-    $('name-card').hidden = true;
-    $('hint').hidden = true;
-  } else if (HTTPS_PORT) {
-    const ios = /iPhone|iPad/.test(navigator.userAgent);
-    $('install-android').hidden = ios;
-    $('install-ios').hidden = !ios;
-    $('setup').hidden = false;
-    updateSecureLink();
-  } else {
-    showError('HTTPS is off on the laptop, so phones on Wi-Fi cannot use the mic. On the laptop, run ' +
-              'pip install -r requirements.txt and start the server again.');
-  }
-}
-
-function showError(text) { errorEl.textContent = text || ''; }
-function setPill(el, cls, text) { el.className = 'pill' + (cls ? ' ' + cls : ''); el.textContent = text; }
-function setFact(id, text, cls) { const el = $(id); el.textContent = text; el.className = cls || ''; }
-function flag(id, value) {
-  if (value === false) setFact(id, 'off', 'v-ok');
-  else if (value === true) setFact(id, 'ON', 'v-bad');
-  else setFact(id, 'not reported', 'v-muted');
-}
-
-function micErrorText(e) {
-  switch (e && e.name) {
-    case 'NotAllowedError': return 'Mic access is blocked. Allow the microphone for this site in the browser settings, then reload the page.';
-    case 'NotFoundError': return 'No microphone found.';
-    case 'NotReadableError': return 'Another app uses the microphone. Close it and try again.';
-    default: return 'Cannot open the mic: ' + ((e && e.message) || e);
-  }
-}
-
-startBtn.addEventListener('click', start);
-nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') start(); });
-
-async function start() {
-  showError('');
-  const name = nameInput.value.trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) {
-    showError('Use 1-32 characters: a-z, 0-9, - and _ (for example phone1).');
-    return;
-  }
-  if (!window.isSecureContext || !navigator.mediaDevices || !window.AudioWorkletNode) {
-    const port = location.port || '80';
-    showError('The browser gives the mic only on HTTPS or on localhost. Android: connect the USB cable, ' +
-              'run adb reverse on the laptop and open http://localhost:' + port + '. iPhone: open the https:// ' +
-              'address that the laptop shows.');
-    return;
-  }
-  phoneName = name;
-  store('phoneName', name);
-  nameInput.value = name;
-  nameInput.disabled = true;
-  startBtn.disabled = true;
-  startBtn.textContent = 'Starting...';
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false, noiseSuppression: false, autoGainControl: false,
-        voiceIsolation: false, channelCount: 1
-      },
-      video: false
-    });
-    const track = stream.getAudioTracks()[0];
-    const trackRate = (track.getSettings() || {}).sampleRate;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    try { ctx = new AC(trackRate ? { sampleRate: trackRate, latencyHint: 'interactive' } : { latencyHint: 'interactive' }); }
-    catch (e) { ctx = new AC(); }
-    if (ctx.state !== 'running') await ctx.resume().catch(() => {});
-    await ctx.audioWorklet.addModule('/capture-worklet.js');
-    const source = ctx.createMediaStreamSource(stream);
-    const node = new AudioWorkletNode(ctx, 'capture', {
-      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-      processorOptions: { chunk: CHUNK }
-    });
-    node.port.onmessage = (e) => onChunk(e.data);
-    source.connect(node);
-    node.connect(ctx.destination);  // the node outputs silence; this keeps it running
-    ctx.onstatechange = updateResume;
-    track.addEventListener('ended', () => fail('The mic stopped. Reload the page and start again.'));
-    track.addEventListener('mute', () => setPill($('mic'), 'bad', 'Mic paused by the phone'));
-    track.addEventListener('unmute', () => setPill($('mic'), 'ok', 'Mic on'));
-  } catch (e) {
-    fail(e && e.name ? micErrorText(e) : 'Cannot start audio: ' + e);
-    return;
-  }
-  startBtn.hidden = true;
-  $('live').hidden = false;
-  renderSettings();
-  updateResume();
-  requestWakeLock();
-  connect();
-  if (!rendering) { rendering = true; requestAnimationFrame(drawMeter); }
-}
-
-function fail(text) {
-  showError(text);
-  try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
-  try { if (ctx) ctx.close(); } catch (e) {}
-  stream = null; ctx = null;
-  clearTimeout(reconnectTimer);
-  if (ws) { ws.onclose = null; try { ws.close(); } catch (e) {} ws = null; }
-  wsReady = false;
-  setRec(false);
-  $('live').hidden = true;
-  startBtn.hidden = false;
-  startBtn.disabled = false;
-  startBtn.textContent = 'Start microphone';
-  nameInput.disabled = false;
-}
-
-function trackSettings() {
-  const s = stream ? (stream.getAudioTracks()[0].getSettings() || {}) : {};
-  const out = {};
-  ['echoCancellation', 'noiseSuppression', 'autoGainControl', 'voiceIsolation',
-   'sampleRate', 'sampleSize', 'channelCount'].forEach((k) => { if (k in s) out[k] = s[k]; });
-  return out;
-}
-
-function renderSettings() {
-  const s = trackSettings();
-  let rate = (ctx.sampleRate / 1000).toFixed(1) + ' kHz';
-  if (s.sampleRate && s.sampleRate !== ctx.sampleRate) rate += ' (mic ' + (s.sampleRate / 1000).toFixed(1) + ')';
-  setFact('f-rate', rate);
-  flag('f-ec', s.echoCancellation);
-  flag('f-ns', s.noiseSuppression);
-  flag('f-agc', s.autoGainControl);
-}
-
-function connect() {
-  clearTimeout(reconnectTimer);
-  wsReady = false;
-  setPill($('conn'), 'warn', 'Connecting');
-  const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/phone');
-  ws = socket;
-  socket.onopen = () => {
-    socket.send(JSON.stringify({
-      type: 'hello', name: phoneName, sample_rate: ctx.sampleRate,
-      settings: trackSettings(), user_agent: navigator.userAgent, device_id: deviceId
-    }));
-    wsReady = true;
-  };
-  socket.onmessage = (e) => {
-    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
-    if (m.type !== 'state') return;
-    if (!slowSince) setPill($('conn'), 'ok', 'Connected to laptop');  // the laptop accepted this phone
-    setRec(m.recording, m.key);
-  };
-  socket.onclose = (e) => {
-    if (ws !== socket) return;
-    wsReady = false;
-    setRec(false);
-    if (e.code === 4001) { setPill($('conn'), 'bad', 'Name in use'); showError('Another page connected as "' + phoneName + '". Reload this page with a different name.'); return; }
-    if (e.code === 4002) { fail(e.reason || 'The laptop rejected this page.'); return; }
-    setPill($('conn'), 'warn', 'Reconnecting');
-    reconnectTimer = setTimeout(connect, 1000);
-  };
-}
-
-function onChunk(buf) {
-  let peak = 0;
-  for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > peak) peak = v; }
-  if (peak > meterPeak) meterPeak = peak;
-  if (!wsReady || ws.readyState !== WebSocket.OPEN) return;
-  if (ws.bufferedAmount > 2000000) {
-    if (!slowSince) { slowSince = Date.now(); setPill($('conn'), 'warn', 'Network too slow'); }
-  } else if (slowSince) {
-    slowSince = 0; setPill($('conn'), 'ok', 'Connected to laptop');
-  }
-  ws.send(buf.buffer);
-}
-
-function drawMeter() {
-  const db = meterPeak > 0 ? 20 * Math.log10(meterPeak) : -Infinity;
-  const fraction = Math.max(0, Math.min(1, (db + 60) / 60));
-  $('meter-fill').style.transform = 'scaleX(' + (1 - fraction).toFixed(3) + ')';
-  $('db').textContent = isFinite(db) ? db.toFixed(0) + ' dBFS' : '-';
-  meterPeak *= 0.9;
-  requestAnimationFrame(drawMeter);
-}
-
-function setRec(on, key) {
-  $('rec-banner').hidden = !on;
-  $('rec-key').textContent = key || '';
-}
-
-async function requestWakeLock() {
-  if (!('wakeLock' in navigator)) { setFact('f-wake', 'not supported', 'v-bad'); return; }
-  try {
-    wakeLock = await navigator.wakeLock.request('screen');
-    setFact('f-wake', 'yes', 'v-ok');
-    wakeLock.addEventListener('release', () => setFact('f-wake', 'no', 'v-bad'));
-  } catch (e) {
-    setFact('f-wake', 'no', 'v-bad');
-  }
-}
-
-function updateResume() {
-  $('resume').hidden = !ctx || ctx.state === 'running';
-}
-$('resume').addEventListener('click', async () => { if (ctx) await ctx.resume().catch(() => {}); updateResume(); });
-
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || !ctx) return;
-  requestWakeLock();
-  if (ctx.state !== 'running') ctx.resume().catch(() => {}).then(updateResume);
-});
-</script>
-</body>
-</html>
-"""
-
 CONTROL_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Phone Recorder Control</title>
+<title>Laptop Recorder Control</title>
 <style>
 """ + SHARED_CSS + """
 body { padding: 24px 16px 40px; }
@@ -2005,12 +1418,12 @@ body { padding: 24px 16px 40px; }
 .bar > div { height: 100%; background: var(--danger); width: 0; }
 .hint { color: var(--muted); font-size: 0.82rem; margin-top: 12px; }
 .empty { color: var(--muted); font-size: 0.9rem; }
-.phone + .phone { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
-.phone .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.phone .name { font-weight: 650; color: var(--bright); font-size: 1rem; }
-.phone .meta { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
-.phone .meter-line { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 10px; align-items: center; }
-.phone .db { text-align: right; font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.source-card + .source-card { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.source-card .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.source-card .name { font-weight: 650; color: var(--bright); font-size: 1rem; }
+.source-card .meta { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+.source-card .meter-line { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 10px; align-items: center; }
+.source-card .db { text-align: right; font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .flags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .flag { font-size: 0.74rem; padding: 2px 8px; border-radius: 6px; background: var(--card-2); border: 1px solid var(--border); color: var(--muted); }
 .flag.ok { color: var(--success); border-color: transparent; background: var(--success-bg); }
@@ -2105,14 +1518,22 @@ body { padding: 24px 16px 40px; }
 .live-confs { margin-top: 8px; font-size: 0.78rem; color: var(--muted); }
 .live-model { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
 .btn.ok { background: var(--success); color: #05070a; border-color: transparent; }
+.mic-picker { margin-bottom: 12px; }
+.mic-picker label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+.mic-select {
+  width: 100%; font: inherit; font-size: 0.9rem; color: var(--bright); background: #05070a;
+  border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px;
+}
+.mic-select:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+.mic-select:disabled { color: var(--muted); opacity: 0.65; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <div>
-      <h1>Phone Recorder</h1>
-      <p class="sub">Records raw keystroke audio from all connected phones at the same time.</p>
+      <h1>Laptop Recorder</h1>
+      <p class="sub">Records raw keystroke audio directly from the laptop microphone.</p>
     </div>
     <span id="server" class="pill">Connecting</span>
   </header>
@@ -2120,14 +1541,14 @@ body { padding: 24px 16px 40px; }
   <section id="ds-card" class="card">
     <h2>Create dataset <span id="ds-total" class="count"></span></h2>
     <div id="ds-idle">
-      <p class="ds-intro">Type normal text on this laptop while all phones record. Each key press becomes a labeled
-        sample for each phone. The label is the physical key that you press, so typing mistakes are OK.</p>
+      <p class="ds-intro">Type normal text on this laptop while the laptop microphone records. Each key press becomes a
+        labeled sample. The label is the physical key that you press, so typing mistakes are OK.</p>
       <div class="fields ds-fields">
         <label>Typist
           <input id="typist" maxlength="80" spellcheck="false" autocomplete="off" placeholder="Name of the person who types">
         </label>
         <label>Note (optional)
-          <input id="note" maxlength="300" spellcheck="false" autocomplete="off" placeholder="For example: phones on the tape marks, quiet room">
+          <input id="note" maxlength="300" spellcheck="false" autocomplete="off" placeholder="For example: quiet room, built-in laptop mic">
         </label>
       </div>
       <div class="fields ds-fields">
@@ -2140,7 +1561,7 @@ body { padding: 24px 16px 40px; }
       </div>
       <div class="ds-start">
         <button id="ds-start" class="btn danger" type="button">Start dataset session</button>
-        <span id="ds-phones" class="empty"></span>
+        <span id="ds-sources" class="empty"></span>
       </div>
       <p id="ds-error" class="error"></p>
     </div>
@@ -2169,7 +1590,7 @@ body { padding: 24px 16px 40px; }
   <section id="live-card" class="card" hidden>
     <h2>Record &amp; decode audio <span id="live-model" class="live-model"></span></h2>
     <div id="live-idle">
-      <p class="ds-intro">Click <b>Record audio</b>, type your keys on the keyboard while <b id="live-phone-name">the phone</b> records, then click <b>Stop &amp; submit audio</b> to process the full clip with the model.</p>
+      <p class="ds-intro">Click <b>Record audio</b>, type your keys on the keyboard while <b id="live-source-name">the laptop microphone</b> records, then click <b>Stop &amp; submit audio</b> to process the full clip with the model.</p>
       <div class="ds-start">
         <button id="live-start" class="btn danger" type="button">Record audio</button>
         <span id="live-hint" class="empty"></span>
@@ -2178,7 +1599,7 @@ body { padding: 24px 16px 40px; }
     </div>
     <div id="live-run" hidden>
       <div id="live-banner" class="take rec">
-        <div class="line"><span id="live-status-text" class="big">Recording from <span id="live-on-phone" class="mono"></span></span><span id="live-pill" class="pill rec">REC</span></div>
+        <div class="line"><span id="live-status-text" class="big">Recording from <span id="live-on-source" class="mono"></span></span><span id="live-pill" class="pill rec">REC</span></div>
       </div>
       <div id="live-out" class="live-out"></div>
       <div class="ds-foot">
@@ -2217,18 +1638,17 @@ body { padding: 24px 16px 40px; }
     </section>
 
     <section class="card">
-      <h2>Phones <span id="phone-count" class="count">0</span></h2>
-      <div id="phones"><p class="empty">Waiting for the server.</p></div>
+      <h2>Microphone <span id="source-count" class="count">0</span></h2>
+      <div id="mic-picker" class="mic-picker" hidden>
+        <label for="mic-select">Input device</label>
+        <select id="mic-select" class="mic-select"></select>
+      </div>
+      <div id="sources"><p class="empty">Waiting for the server.</p></div>
     </section>
 
     <section class="card">
       <h2>Last take</h2>
       <div id="last"><p class="empty">Nothing recorded yet.</p></div>
-    </section>
-
-    <section class="card">
-      <h2>Connect a phone</h2>
-      <div id="links" class="links"></div>
     </section>
   </div>
 
@@ -2243,7 +1663,6 @@ body { padding: 24px 16px 40px; }
 
 <script>
 const CLASSES = __CLASSES__;
-const LINKS = __LINKS__;
 const $ = (id) => document.getElementById(id);
 const keyInput = $('key'), secondsInput = $('seconds'), startBtn = $('start'), stopBtn = $('stop');
 let state = null, recording = false, busy = false, failures = 0, sessionActive = false, liveActive = false, liveBusy = false, liveTyped = '';
@@ -2253,39 +1672,11 @@ function esc(s) {
 }
 function dbText(level) { return level > 0 ? (20 * Math.log10(level)).toFixed(0) + ' dBFS' : '-'; }
 function meterScale(level) { return level > 0 ? Math.max(0, Math.min(1, (20 * Math.log10(level) + 60) / 60)) : 0; }
-function device(ua) {
-  const os = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android'
-    : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : 'Unknown device';
-  const browser = /EdgA?\\//.test(ua) ? 'Edge' : /CriOS|Chrome\\//.test(ua) ? 'Chrome' : /FxiOS|Firefox\\//.test(ua) ? 'Firefox'
-    : /Safari\\//.test(ua) ? 'Safari' : 'browser';
-  return os + ', ' + browser;
-}
 function flagHtml(label, value) {
   if (value === false) return '<span class="flag ok">' + label + ' off</span>';
   if (value === true) return '<span class="flag bad">' + label + ' ON</span>';
-  return '<span class="flag" title="The browser does not report this setting">' + label + ' ?</span>';
+  return '<span class="flag" title="Setting not reported">' + label + ' ?</span>';
 }
-
-// ---- links ------------------------------------------------------------
-(function renderLinks() {
-  let html = '';
-  if (LINKS.wifi) {
-    html += '<div><div class="label">Phones on Wi-Fi: open this on each phone. The page shows a one-time setup.</div>' +
-      '<code>' + esc(LINKS.setup) + '</code></div>' +
-      '<div><div class="label">After the setup, the phones use</div><code>' + esc(LINKS.wifi) + '</code></div>';
-  } else {
-    html += '<p>Phones on Wi-Fi cannot connect now. Read the message in the terminal of the server.</p>';
-  }
-  html += '<div><div class="label">Android with a USB cable (run on this laptop, then open on the phone)</div>' +
-    '<code>' + esc(LINKS.adb) + '</code><code>' + esc(LINKS.usb) + '</code></div>';
-  html += '<p>If Chrome on the phone asks "Connect to nearby devices?" or shows ERR_LOCAL_NETWORK_PERMISSION_MISSING, ' +
-    'tap Continue, then Allow, and reload the page.</p>';
-  html += '<p>The laptop and the phones must be on the same Wi-Fi. If a phone cannot open the page, first make sure ' +
-    'that the firewall of this laptop allows Python (Windows: Private and Public networks). If it still fails, the ' +
-    'Wi-Fi blocks devices from each other (usual on university Wi-Fi). Then connect the laptop and the phones to a ' +
-    'phone hotspot.</p>';
-  $('links').innerHTML = html;
-})();
 
 // ---- key grid ---------------------------------------------------------
 const chips = {};
@@ -2331,9 +1722,9 @@ const LEGENDS = {
     '<span><i style="background: var(--warn)"></i>Started</span>' +
     '<span><i style="background: var(--border)"></i>None yet</span>' +
     '<span><i style="background: var(--card-2)"></i>Not a physical key (shares a key, same sound)</span>' +
-    '<span>Number: key presses typed for this key (each gives one sample per phone)</span>',
-  takes: '<span><i style="background: var(--success)"></i>All connected phones have a take</span>' +
-    '<span><i style="background: var(--warn)"></i>Some phones have a take</span>' +
+    '<span>Number: key presses typed for this key</span>',
+  takes: '<span><i style="background: var(--success)"></i>Microphone has a take</span>' +
+    '<span><i style="background: var(--warn)"></i>Partial takes</span>' +
     '<span><i style="background: var(--border)"></i>No take</span>' +
     '<span>Number: spectrograms of the key</span>',
 };
@@ -2364,7 +1755,7 @@ function renderKeys(s) {
     $('spec-total').textContent = Math.round(100 * haveSum / Math.max(targetSum, 1)) + '% of target';
   } else {
     const wavs = (s.progress || {}).wavs || {};
-    const connected = s.phones.map((p) => p.name);
+    const connected = s.sources.map((p) => p.name);
     const target = connected.length ? connected : Object.keys(wavs);
     let done = 0;
     CLASSES.forEach((c) => {
@@ -2383,21 +1774,47 @@ function renderKeys(s) {
   }
 }
 
-// ---- phones -----------------------------------------------------------
-function renderPhones(s) {
-  $('phone-count').textContent = s.phones.length;
-  const box = $('phones');
-  if (!s.phones.length) {
-    box.innerHTML = '<p class="empty">No phone is connected. Open the address from "Connect a phone" on each phone and tap Start microphone.</p>';
+// ---- audio input (laptop microphone) ----------------------------------
+let micListSig = null;
+function renderMicPicker(s) {
+  const mic = s.mic;
+  const wrap = $('mic-picker');
+  const sel = $('mic-select');
+  if (!mic || !mic.devices || !mic.devices.length) {
+    wrap.hidden = true;
     return;
   }
-  const existing = new Map([...box.querySelectorAll('.phone')].map((el) => [el.dataset.name, el]));
-  if (box.querySelector('.empty')) box.innerHTML = '';
-  s.phones.forEach((p, i) => {
+  wrap.hidden = false;
+  const sig = JSON.stringify({ devices: mic.devices, active: mic.active });
+  if (sig !== micListSig) {
+    micListSig = sig;
+    sel.innerHTML = mic.devices.map((d) =>
+      '<option value="' + d.index + '"' + (d.index === mic.active ? ' selected' : '') + '>' +
+      esc(d.name) + ' [' + esc(d.hostapi) + ']' + (d.default ? ' (Default)' : '') + '</option>'
+    ).join('');
+  }
+  sel.disabled = busy || recording || sessionActive || liveBusy;
+}
+$('mic-select').addEventListener('change', (e) => {
+  const id = Number(e.target.value);
+  if (Number.isFinite(id) && !busy) post('/api/mic/select', { device: id });
+});
+function renderSources(s) {
+  renderMicPicker(s);
+  $('source-count').textContent = s.sources.length ? s.sources.length + ' ready' : '0';
+  const box = $('sources');
+  const micErr = s.mic && s.mic.error ? '<p class="error">' + esc(s.mic.error) + '</p>' : '';
+  if (!s.sources.length) {
+    box.innerHTML = '<p class="empty">Laptop microphone is not connected yet.</p>' + micErr;
+    return;
+  }
+  const existing = new Map([...box.querySelectorAll('.source-card')].map((el) => [el.dataset.name, el]));
+  if (box.querySelector('.empty') || box.querySelector('.error')) box.innerHTML = '';
+  s.sources.forEach((p, i) => {
     let el = existing.get(p.name);
     if (!el) {
       el = document.createElement('div');
-      el.className = 'phone';
+      el.className = 'source-card';
       el.dataset.name = p.name;
       el.innerHTML = '<div class="head"><div><div class="name"></div><div class="meta"></div></div><span class="pill"></span></div>' +
         '<div class="meter-line"><div class="meter"><div></div></div><span class="db"></span></div><div class="flags"></div>';
@@ -2405,11 +1822,11 @@ function renderPhones(s) {
     if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
     existing.delete(p.name);
     el.querySelector('.name').textContent = p.name;
-    el.querySelector('.meta').textContent = device(p.user_agent) + ' \\u00b7 ' + p.transport + ' \\u00b7 ' + (p.sample_rate / 1000).toFixed(1) + ' kHz';
+    el.querySelector('.meta').textContent = (p.device_label || 'Laptop microphone') + ' \\u00b7 ' + p.transport + ' \\u00b7 ' + (p.sample_rate / 1000).toFixed(1) + ' kHz';
     const pill = el.querySelector('.pill');
     if (p.stalled) { pill.className = 'pill bad'; pill.textContent = p.silent_s ? 'No audio for ' + Math.round(p.silent_s) + ' s' : 'No audio'; }
     else if (p.in_take) { pill.className = 'pill rec'; pill.textContent = 'Recording'; }
-    else { pill.className = 'pill ok'; pill.textContent = 'Streaming'; }
+    else { pill.className = 'pill ok'; pill.textContent = 'Active'; }
     el.querySelector('.meter > div').style.transform = 'scaleX(' + (1 - meterScale(p.level)).toFixed(3) + ')';
     el.querySelector('.db').textContent = dbText(p.level);
     const st = p.settings || {};
@@ -2417,6 +1834,7 @@ function renderPhones(s) {
       flagHtml('Noise supp.', st.noiseSuppression) + flagHtml('Auto gain', st.autoGainControl);
   });
   existing.forEach((el) => el.remove());
+  if (micErr) box.insertAdjacentHTML('beforeend', micErr);
 }
 
 // ---- take and results -------------------------------------------------
@@ -2430,7 +1848,7 @@ function renderTake(s) {
       ? '<span class="big">Get ready...</span><span class="pill warn">starts in ' + t.lead_in.toFixed(1) + ' s</span>'
       : '<span class="big">' + t.elapsed.toFixed(1) + ' s' + total + '</span><span class="pill rec">REC <span class="key">' + esc(t.key) + '</span></span>';
     const width = t.seconds > 0 ? Math.min(100, 100 * t.elapsed / t.seconds) : 0;
-    const per = t.phones.map((p) => esc(p.name) + ': ' + p.seconds.toFixed(1) + ' s' + (p.lost ? ' (disconnected)' : '')).join(' \\u00b7 ');
+    const per = t.sources.map((p) => esc(p.name) + ': ' + p.seconds.toFixed(1) + ' s' + (p.lost ? ' (stopped)' : '')).join(' \\u00b7 ');
     box.innerHTML = '<div class="line">' + head + '</div>' +
       (t.seconds > 0 ? '<div class="bar"><div style="width:' + width.toFixed(1) + '%"></div></div>' : '') +
       '<div class="line"><span class="empty">File: ' + esc(t.base) + '.wav \\u00b7 ' + per + '</span></div>';
@@ -2439,9 +1857,9 @@ function renderTake(s) {
     box.innerHTML = '<span class="empty">Saving...</span>';
   } else {
     box.className = 'take';
-    box.innerHTML = s.phones.length
+    box.innerHTML = s.sources.length
       ? '<span class="empty">Ready. Type a key or select one below, then click Start.</span>'
-      : '<span class="empty">Waiting for a phone to connect.</span>';
+      : '<span class="empty">Waiting for the laptop microphone.</span>';
   }
 }
 
@@ -2463,7 +1881,7 @@ function renderLast(s) {
     const warn = r.warnings.length
       ? '<ul>' + r.warnings.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul>'
       : '<div class="ok-line">OK</div>';
-    return '<div class="result"><div class="head"><span>' + esc(r.phone) + '</span><span>' + info + '</span></div>' +
+    return '<div class="result"><div class="head"><span>' + esc(r.source) + '</span><span>' + info + '</span></div>' +
       (r.path ? '<code class="path">' + esc(r.path) + '</code>' : '') + clicks + warn + '</div>';
   }).join('') + '</div>';
 }
@@ -2471,7 +1889,7 @@ $('last').addEventListener('click', (e) => {
   const button = e.target.closest('[data-delete]');
   if (!button || busy) return;
   const number = Number(button.dataset.delete);
-  if (confirm('Delete take ' + number + '? This deletes its WAV files and spectrograms for all phones.')) {
+  if (confirm('Delete take ' + number + '? This deletes its WAV files and spectrograms.')) {
     post('/api/delete-last', { number: number });
   }
 });
@@ -2660,10 +2078,10 @@ let dsRunShown = false;
 function renderDataset(s) {
   const ds = s.session, proc = s.processing;
   $('ds-total').textContent = ((s.dataset || {}).sessions || 0) + ' sessions';
-  $('ds-phones').textContent = s.phones.length
-    ? 'Records ' + s.phones.map((p) => p.name).join(', ') + ' at the same time.'
-    : 'Connect the phones first.';
-  $('ds-start').disabled = busy || !s.phones.length || !!s.take || !!s.live || s.saving || !!proc;
+  $('ds-sources').textContent = s.sources.length
+    ? 'Recording from ' + s.sources.map((p) => p.name).join(', ') + '.'
+    : 'Waiting for the laptop microphone.';
+  $('ds-start').disabled = busy || !s.sources.length || !!s.take || !!s.live || s.saving || !!proc;
   $('ds-idle').hidden = !!ds;
   $('ds-run').hidden = !ds;
   if (ds) {
@@ -2671,7 +2089,7 @@ function renderDataset(s) {
     $('ds-time').textContent = fmtTime(ds.elapsed);
     $('ds-presses').textContent = ds.presses;
     $('ds-last').textContent = ds.last_key || '-';
-    $('ds-per').innerHTML = ds.phones.map((p) => esc(p.name) + ' <b>' + p.seconds.toFixed(0) + 's</b>' + (p.lost ? ' (lost)' : '')).join(' \\u00b7 ');
+    $('ds-per').innerHTML = ds.sources.map((p) => esc(p.name) + ' <b>' + p.seconds.toFixed(0) + 's</b>' + (p.lost ? ' (stopped)' : '')).join(' \\u00b7 ');
     $('focus-warn').hidden = document.hasFocus();
     $('typing').classList.toggle('blurred', !document.hasFocus());
   } else {
@@ -2724,14 +2142,14 @@ function liveCharHtml(ev) {
 function renderLive(s) {
   const lv = s.live;
   $('live-card').hidden = !(s.has_model || lv);
-  const canStart = !busy && s.phones.length && !s.take && !s.session && s.has_model;
+  const canStart = !busy && s.sources.length && !s.take && !s.session && s.has_model;
   if (!lv) {
     $('live-idle').hidden = false;
     $('live-run').hidden = true;
     $('live-start').disabled = !canStart;
-    $('live-phone-name').textContent = s.phones.length ? s.phones[0].name : 'the phone';
+    $('live-source-name').textContent = s.sources.length ? s.sources[0].name : 'the laptop microphone';
     $('live-hint').textContent = !s.has_model ? 'Train a model first (python src/classifier.py --train).'
-      : s.phones.length ? '' : 'Connect the phone first.';
+      : s.sources.length ? '' : 'Waiting for the laptop microphone.';
     $('live-model').textContent = '';
     return;
   }
@@ -2752,7 +2170,7 @@ function renderLive(s) {
     banner.className = 'take rec';
     pill.className = 'pill rec';
     pill.textContent = 'REC';
-    statusEl.innerHTML = 'Recording <span class="mono">' + esc(lv.phone) + '</span>' +
+    statusEl.innerHTML = 'Recording <span class="mono">' + esc(lv.source) + '</span>' +
       (lv.connected ? '' : ' (disconnected)') + ' &middot; ' + (lv.duration_sec || 0).toFixed(1) + 's';
     btnAgain.hidden = true;
     btnSubmit.hidden = false;
@@ -2776,7 +2194,7 @@ function renderLive(s) {
     banner.className = 'take';
     pill.className = 'pill';
     pill.textContent = 'DECODING';
-    statusEl.innerHTML = 'Processing audio from <span class="mono">' + esc(lv.phone) + '</span>...';
+    statusEl.innerHTML = 'Processing audio from <span class="mono">' + esc(lv.source) + '</span>...';
     btnAgain.hidden = true;
     btnSubmit.hidden = false;
     btnSubmit.disabled = true;
@@ -2792,7 +2210,7 @@ function renderLive(s) {
   banner.className = 'take';
   pill.className = 'pill';
   pill.textContent = res.error ? 'ERROR' : 'DONE';
-  statusEl.innerHTML = 'Decoded <span class="mono">' + esc(lv.phone || res.phone || '') + '</span> &middot; ' +
+  statusEl.innerHTML = 'Decoded <span class="mono">' + esc(lv.source || res.source || '') + '</span> &middot; ' +
     Number(res.duration_sec || 0).toFixed(1) + 's &middot; ' + (res.detected_clicks || 0) + ' clicks';
   btnAgain.hidden = false;
   btnAgain.disabled = !canStart;
@@ -2831,7 +2249,7 @@ function startLive() {
   if (busy) return;
   liveTyped = '';
   if (document.activeElement) document.activeElement.blur();
-  post('/api/live/start', { phone: (state && state.phones[0] && state.phones[0].name) || '' });
+  post('/api/live/start', { source: (state && state.sources[0] && state.sources[0].name) || '' });
 }
 function submitLive() {
   if (busy) return;
@@ -2853,11 +2271,11 @@ function render(s) {
   liveActive = !!(s.live && s.live.on);
   liveBusy = !!(s.live && (s.live.on || s.live.processing));
   const blocked = recording || sessionActive || liveBusy || s.saving || !!s.processing;
-  startBtn.disabled = busy || blocked || !s.phones.length;
+  startBtn.disabled = busy || blocked || !s.sources.length;
   stopBtn.disabled = busy || !recording;
   keyInput.disabled = recording || sessionActive || liveBusy;
   secondsInput.disabled = recording || sessionActive || liveBusy;
-  renderPhones(s);
+  renderSources(s);
   renderTake(s);
   renderLast(s);
   renderDataset(s);
@@ -2898,7 +2316,7 @@ window.addEventListener('keydown', (e) => {
   if (liveActive) {
     if (e.key === 'Escape') { if (!busy) stopLive(); return; }
     if (e.metaKey || e.ctrlKey || e.altKey) return;  // let shortcuts work
-    e.preventDefault();  // the keys are for the phone to hear, not to type into the page
+    e.preventDefault();  // the keys are for the microphone to hear, not to type into the page
     if (!e.repeat) {
       if (e.key === 'Backspace') {
         liveTyped = liveTyped.slice(0, -1);
@@ -2935,8 +2353,8 @@ async function poll() {
       $('ds-start').disabled = true;
       startBtn.disabled = stopBtn.disabled = true;
       keyInput.disabled = secondsInput.disabled = false;
-      $('phone-count').textContent = '0';
-      $('phones').innerHTML = '<p class="empty">The server does not run. Start it again with python src/phone_recorder.py. The phones connect again automatically.</p>';
+      $('source-count').textContent = '0';
+      $('sources').innerHTML = '<p class="empty">The server does not run. Start it again with python src/laptop_recorder.py.</p>';
       $('take').className = 'take';
       $('take').innerHTML = '<span class="empty">Waiting for the server.</span>';
     }

@@ -1,16 +1,15 @@
-"""Extract labeled keystroke spectrograms from per-key PHONE recordings.
+"""Extract labeled keystroke spectrograms from per-key audio recordings.
 
 Workflow:
-  1. On the phone, record ONE key at a time. Tap the key ~40 times into a file.
-  2. Name each file after the key and put them in data/phone_recordings/:
+  1. Record ONE key at a time (~40 taps per file).
+  2. Name each file after the key and put it in data/recordings/:
        a.wav       -> class 'a'
        space.wav   -> class 'space'   (use the word 'space', not a blank)
        1.wav       -> class '1'
        sym_dot.wav -> class '.'  (use the safe names from signal_processing.py
                                    for symbols: sym_dot, sym_comma, sym_semicolon, ...)
-  3. Run:  python src/extract_phone.py
-     Add --fresh to wipe old spectrograms first (recommended: the old laptop
-     data was silent and must be removed).
+  3. Run:  python src/extract_clicks.py
+     Add --fresh to wipe old spectrograms first.
 
 WAV is easiest. M4A works only if ffmpeg is installed on this machine.
 """
@@ -151,7 +150,7 @@ def extract_file(path: Path, out_root: Path, prefix: str | None = None) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", default=str(PROJECT_ROOT / "data" / "phone_recordings"),
+    parser.add_argument("--input", default=str(PROJECT_ROOT / "data" / "recordings"),
                         help="Folder of per-key recordings (filename = key)")
     parser.add_argument("--fresh", action="store_true",
                         help="Delete data/spectrograms before extracting (removes old silent data)")
@@ -162,7 +161,7 @@ def main():
 
     if not in_dir.exists():
         in_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Created {in_dir}. Put your per-key phone recordings there (a.wav, space.wav, ...).")
+        print(f"Created {in_dir}. Put your per-key recordings there (a.wav, space.wav, ...).")
         return
 
     if args.fresh and out_root.exists():

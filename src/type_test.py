@@ -1,19 +1,18 @@
 """Type a phrase, and the model guesses what you typed from the sound.
 
 How to use:
-  1. Start the server and connect the one phone you trained on (phone2).
+  1. Start the recorder server (python src/laptop_recorder.py).
   2. In the control panel, click Start dataset session. Type a short phrase, using
-     the keys the model knows (letters a d f g h j k l r s and space). You can ignore
-     the prompt and type your own words. Click Stop.
+     the keys the model knows (for example a d f g h j k l r s and space). You can
+     ignore the prompt and type your own words. Click Stop session.
   3. Run this:
          python src/type_test.py
-     It takes the newest session, finds every key press in the phone's audio, runs the
+     It takes the newest session, finds every key press in the audio, runs the
      model, and prints what you typed next to what the model heard.
 
 Options:
   python src/type_test.py <session-dir>   use a specific session
-  --phone phone2                          which phone to listen to (default: the one
-                                          the model was trained on, else the first)
+  --source laptop                         which source to score (default: first)
   --model <path>                          another checkpoint
 """
 
@@ -48,19 +47,19 @@ def show(char: str) -> str:
     return "space" if char == " " else char
 
 
-def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | None = None) -> dict:
+def reconstruct(session_dir: Path, model_path: str | None = None, source: str | None = None) -> dict:
     predictor = KeystrokePredictor(model_path=model_path)
     known = set(predictor.classes) if predictor.classes else None
 
     rows = []
     with (session_dir / "events.csv").open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    phones = sorted({r["phone"] for r in rows})
-    if phone is None:
-        phone = next((p for p in phones if known and p), None) or (phones[0] if phones else None)
-    rows = sorted((r for r in rows if r["phone"] == phone), key=lambda r: int(r["press"]))
+    sources = sorted({r.get("source") or r.get("phone") for r in rows if (r.get("source") or r.get("phone"))})
+    if source is None:
+        source = next((s for s in sources if known and s), None) or (sources[0] if sources else None)
+    rows = sorted((r for r in rows if (r.get("source") or r.get("phone")) == source), key=lambda r: int(r["press"]))
     if not rows:
-        raise ValueError(f"No key presses for {phone} in this session.")
+        raise ValueError(f"No key presses for {source} in this session.")
 
     typed, heard, marks = [], [], []
     heard_probs = []
@@ -90,7 +89,7 @@ def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | N
 
     decoder = LanguageDecoder()
     repaired = decoder.decode_phrase(heard_probs, CLASSES, known_keys=known) if heard_probs else ""
-    return {"phone": phone, "typed": "".join(typed), "heard": "".join(heard),
+    return {"source": source, "typed": "".join(typed), "heard": "".join(heard),
             "repaired": repaired, "marks": "".join(marks), "hits": hits, "total": total,
             "known": sorted(known) if known else None}
 
@@ -98,7 +97,7 @@ def reconstruct(session_dir: Path, model_path: str | None = None, phone: str | N
 def main() -> None:
     ap = argparse.ArgumentParser(description="Type a phrase and let the model guess it from the sound.")
     ap.add_argument("session", nargs="?", type=Path, help="Session folder (default: the newest)")
-    ap.add_argument("--phone", default=None, help="Which phone to listen to")
+    ap.add_argument("--source", default=None, help="Which audio source to score")
     ap.add_argument("--model", default=None, help="Checkpoint path")
     args = ap.parse_args()
 
@@ -107,8 +106,8 @@ def main() -> None:
         print("No session found. Record one first: Start dataset session, type a phrase, Stop.")
         return
 
-    r = reconstruct(session, model_path=args.model, phone=args.phone)
-    print(f"\nSession {session.name}  |  phone {r['phone']}")
+    r = reconstruct(session, model_path=args.model, source=args.source)
+    print(f"\nSession {session.name}  |  source {r['source']}")
     if r["known"]:
         print(f"The model knows these keys: {' '.join(show(c) for c in r['known'])}")
     print()
